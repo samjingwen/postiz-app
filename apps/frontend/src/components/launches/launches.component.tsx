@@ -1,4 +1,5 @@
 'use client';
+// Modified 2026-12-22: offer corresponding source for local builds (AGPL-3.0-only).
 
 import {
   AddProviderButton,
@@ -787,6 +788,16 @@ export const LaunchesComponent = () => {
                 />
               ))}
             </div>
+            {process.env.NEXT_PUBLIC_LOCAL_SOURCE === '1' && (
+              <a
+                className="text-center text-[13px] underline underline-offset-2"
+                href="/source/postiz.tar.gz"
+                download
+                aria-label="Download the source code for this Postiz build (AGPLv3)"
+              >
+                {collapseMenu === '1' && !channelsOpen ? 'AGPL' : 'Source code (AGPLv3)'}
+              </a>
+            )}
             <div className="mt-[5px] text-center flex flex-col mobile:hidden">
               {billingEnabled && user?.isLifetime && (
                 <div>{capitalize(user?.tier?.current || '')} tier</div>

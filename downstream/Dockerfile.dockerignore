@@ -1,5 +1,6 @@
 **
 !LICENSE
+!source.tar.gz
 !package.json
 !pnpm-lock.yaml
 !apps/

@@ -27,6 +27,16 @@ export default async function AuthLayout({
           <div className="w-full max-w-[440px] mx-auto justify-center gap-[20px] h-full flex flex-col text-white">
             <LogoTextComponent />
             <div className="flex">{children}</div>
+            {/* Modified 2026-12-22: corresponding source for this AGPLv3 build. */}
+            {process.env.NEXT_PUBLIC_LOCAL_SOURCE === '1' && (
+              <a
+                className="text-center text-[13px] underline underline-offset-2"
+                href="/source/postiz.tar.gz"
+                download
+              >
+                Download Postiz source code (AGPLv3)
+              </a>
+            )}
           </div>
         </div>
         <div className="text-[36px] flex-1 pt-[88px] hidden lg:flex flex-col items-center">

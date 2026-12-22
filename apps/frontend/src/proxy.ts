@@ -1,3 +1,4 @@
+// Modified 2026-12-22: serve this build's AGPLv3 source archive.
 import { NextResponse } from 'next/server';
 import type { NextRequest } from 'next/server';
 import { getCookieUrlFromDomain } from '@gitroom/helpers/subdomain/subdomain.management';
@@ -43,6 +44,9 @@ export async function proxy(request: NextRequest) {
   }
 
   if (
+    (process.env.NEXT_PUBLIC_LOCAL_SOURCE === '1' &&
+      nextUrl.pathname === '/source/postiz.tar.gz' &&
+      ['GET', 'HEAD'].includes(request.method)) ||
     nextUrl.pathname.startsWith('/uploads/') ||
     nextUrl.pathname.startsWith('/p/') ||
     nextUrl.pathname.startsWith('/provider/') ||

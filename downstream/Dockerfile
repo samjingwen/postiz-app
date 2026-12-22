@@ -20,6 +20,7 @@ COPY libraries/ ./libraries/
 COPY apps/ ./apps/
 RUN --network=none pnpm run build:backend
 RUN --network=none pnpm run build:orchestrator
+ENV NEXT_PUBLIC_LOCAL_SOURCE=1
 RUN --network=none pnpm run build:frontend
 
 FROM upstream AS runtime
@@ -30,6 +31,7 @@ RUN --network=none node -e "for (const p of ['apps/backend/dist','apps/orchestra
 COPY --from=build /app/apps/ ./apps/
 COPY --from=build /app/libraries/ ./libraries/
 COPY --from=build /app/node_modules/@postiz/delivery-store/ ./node_modules/@postiz/delivery-store/
+COPY source.tar.gz ./apps/frontend/public/source/postiz.tar.gz
 COPY package.json LICENSE ./
 COPY downstream/ ./downstream/
 ARG REVISION

@@ -136,3 +136,17 @@ Retain upstream notices and date downstream modifications.
 Before providing network access to a modified build, prominently offer its users the complete corresponding source for that exact build, including the build and installation scripts, at no charge.
 Keep a record of the source commit, image digest, tested rollback image and outstanding jobs for each release.
 Follow [upstream contribution rules](../CONTRIBUTING.md) for any separate proposal to upstream.
+
+Run `python3 -B downstream/build.py` from a clean, reviewed branch with the digest-pinned ARM64 base image already present.
+This loads a local image and prints the source commit, lockfile digest, patch digest, rollback reference and image ID.
+No registry push or deployment runs.
+The build uses the base image's pinned Node, pnpm, Prisma and dependency installation, regenerates the isolated delivery client and compiles the backend, orchestrator and composer without network access.
+The source archive at `/source/postiz.tar.gz` contains the exact tracked files, license, dependency lockfile and build scripts under `postiz/`.
+The login screen and calendar link to this archive.
+For verification, unpack it in a clean directory and compare it against `git archive --prefix=postiz/` of the revision on the image label.
+The commit can also be checked out directly from this fork for rebuilding.
+
+The fork maintainer owns each security upgrade, test run, release record and rollback rehearsal.
+Track official releases, prioritize urgent fixes and pause direct dispatch when necessary.
+An upstream submission requires a separate human decision, original work meeting the project's contribution policy, the contribution form and the applicable CLA.
+Retire downstream delivery code once an official version passes the same approval, transport, evidence and recovery checks and all outstanding jobs have been reconciled.
