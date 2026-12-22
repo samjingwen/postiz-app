@@ -1008,6 +1008,69 @@ test('revocation after intent or a missed window cannot be retried as a fresh wr
   assert.equal(calls.start, 0);
 });
 
+test('reconciliation annotates the same calendar entry and repairs its receipt without publication', async () => {
+  const fixture = await approved();
+  const { id, grant } = fixture;
+  const cut = Buffer.concat([bytes, Buffer.from([0, 0, 0, 8, 102, 114, 101, 101])]);
+  Object.assign(grant, { original: sha('calendar work'), asset: sha(cut), bytes: cut.length });
+  fixture.save();
+  replace(fixture.video, cut);
+  const booking = await direct.verify(org.id, id);
+  assert.equal((await claims.claim(booking)).created, true);
+  await edit(id, {
+    state: 'QUEUE',
+    settings: JSON.stringify({ ...grant.settings, direct_revision: booking.revision }),
+  });
+  const repository = new DirectRepository(db);
+  const { provider, calls, proof, limits } = await attempt('f-calendar');
+  proof.native = booking.native;
+  limits.bytes = cut.length;
+  const worker = new DirectAttempt(claims, repository);
+  const run = (readOnly = false) => worker.calendarStep(booking, limits, provider, readOnly);
+  for (let n = 0; n < 3; n++) await run();
+  provider.publish = async () => {
+    calls.finish++;
+    throw new Error('lost commit');
+  };
+  await assert.rejects(run(), /reconcile/);
+  const unknown = await get(id);
+  assert.match(unknown.note, /Publication unconfirmed/);
+  assert.equal(unknown.releaseId, null);
+  await activity.changeState(id, 'ERROR', 'private transport failure', {
+    private: 'must never be stored',
+  });
+  assert.doesNotMatch((await get(id)).error, /private/);
+  const original = provider.readback;
+  provider.readback = async () => null;
+  for (let n = 0; n < 3; n++) {
+    const status = await run(true);
+    assert.deepEqual(status, { status: 'pending', pendingData: { directDraft: id } });
+  }
+  const broken = new DirectAttempt(claims, {
+    reflect: async () => {
+      throw new Error('calendar unavailable');
+    },
+  });
+  provider.readback = original;
+  await assert.rejects(broken.calendarStep(booking, limits, provider, true), /calendar unavailable/);
+  assert.equal((await get(id)).releaseId, null);
+  assert.equal((await run(true)).postId, proof.release);
+  const published = await get(id);
+  assert.equal(published.state, 'PUBLISHED');
+  assert.equal(published.publishedAt.getTime(), proof.publishedAt.getTime());
+  assert.equal(published.note, null);
+  assert.equal(published.releaseURL, proof.permalink);
+  assert.equal((await run()).postId, proof.release);
+  await activity.updatePost(id, proof.release, proof.permalink);
+  await activity.changeState(id, 'ERROR', 'late workflow error');
+  await assert.rejects(activity.updatePost(id, 'unverified', proof.permalink), /matching verified/);
+  assert.deepEqual(await get(id), published);
+  assert.equal(calls.finish, 1);
+  assert.equal(calls.start, 1);
+  await assert.rejects(service.updateReleaseId(org.id, id, 'unrelated'), /enrolled/);
+  await assert.rejects(api.changePostStatus(org, id, { status: 'schedule' }), /inactive/);
+});
+
 test('transfer pins HTTPS origin, paths, session, size and headers with no redirects', async () => {
   const uri = 'https://rupload.facebook.com/video-upload/v27.0/321';
   const session = uploadSession('facebook', '321', uri);

@@ -3,6 +3,8 @@ import { Injectable } from '@nestjs/common';
 import { CreationMethod, Integration } from '@prisma/client';
 import { randomUUID } from 'node:crypto';
 import { PrismaService } from '../prisma.service';
+import type { DeliveryOwner } from '@postiz/delivery-store';
+import { draftId, hold } from './direct.approval';
 
 const identity = {
   id: true,
@@ -115,5 +117,139 @@ export class DirectRepository {
       where: { id, organizationId, state: 'QUEUE', deletedAt: null },
       data: { state: 'DRAFT' },
     });
+  }
+
+  async acknowledge(id: string, releaseId: string, releaseURL: string) {
+    const saved = await this.db.post.findFirst({
+      where: {
+        id,
+        group: id,
+        state: 'PUBLISHED',
+        releaseId,
+        releaseURL,
+        publishedAt: { not: null },
+        deletedAt: null,
+      },
+      select: { id: true },
+    });
+    if (!saved || !releaseId || !releaseURL)
+      hold('no matching verified receipt');
+    return saved;
+  }
+
+  async workflowError(id: string) {
+    return this.db.post.updateMany({
+      where: {
+        id,
+        group: id,
+        state: 'QUEUE',
+        releaseId: null,
+        publishedAt: null,
+        deletedAt: null,
+      },
+      data: {
+        state: 'ERROR',
+        error:
+          'Direct upload held. Reconcile the original placement before further action.',
+      },
+    });
+  }
+
+  // Write only a safe note or a verified release to the original calendar
+  // entry. A stale activity must not mark an edited or cancelled post.
+  async reflect(result: DeliveryOwner) {
+    if (result.transport !== 'direct' || !draftId.test(result.draft)) {
+      hold('expected a direct calendar entry');
+    }
+    const post = await this.db.post.findFirst({
+      where: {
+        id: result.draft,
+        organizationId: result.workspace,
+        integrationId: result.connection,
+        group: result.draft,
+        deletedAt: null,
+        parentPostId: null,
+        integration: {
+          internalId: result.native,
+          providerIdentifier: result.platform,
+          organizationId: result.workspace,
+        },
+      },
+      select: {
+        state: true,
+        settings: true,
+        updatedAt: true,
+        releaseId: true,
+        releaseURL: true,
+        publishedAt: true,
+        note: true,
+      },
+    });
+    if (!post) hold('calendar entry unavailable');
+    let settings: Record<string, unknown>;
+    try {
+      settings = JSON.parse(post.settings || '{}');
+    } catch {
+      hold('invalid calendar entry');
+    }
+    if (
+      settings?.direct_upload !== 'v1' ||
+      settings.direct_revision !== result.revision ||
+      settings.__type !== result.platform ||
+      settings.post_type !== (result.format === 'reel' ? 'post' : 'story')
+    ) {
+      hold('calendar revision changed');
+    }
+    if (
+      post.state === 'PUBLISHED' &&
+      result.phase === 'confirmed' &&
+      result.release &&
+      post.releaseId === result.release &&
+      post.releaseURL === result.permalink &&
+      post.publishedAt?.getTime() === result.publishedAt?.getTime()
+    )
+      return;
+    if (
+      post.releaseId ||
+      post.releaseURL ||
+      post.publishedAt ||
+      !['QUEUE', 'ERROR'].includes(post.state)
+    )
+      hold('calendar entry is no longer eligible');
+    const confirmed = result.phase === 'confirmed';
+    if (
+      confirmed &&
+      (!result.release || !result.permalink || !result.publishedAt)
+    )
+      hold('missing release evidence');
+    const note = ['publishing', 'confirming'].includes(result.phase)
+      ? 'Publication unconfirmed. Check this entry with read-only reconciliation. Do not repost.'
+      : ['starting', 'transferring', 'uncertain', 'held'].includes(result.phase)
+      ? 'Direct upload unconfirmed. Keep this entry and reconcile the existing attempt.'
+      : 'Direct upload pending. Processing this placement.';
+    if (!confirmed && post.note === note) return;
+    const write = await this.db.post.updateMany({
+      where: {
+        id: result.draft,
+        organizationId: result.workspace,
+        state: post.state,
+        settings: post.settings,
+        updatedAt: post.updatedAt,
+        deletedAt: null,
+        releaseId: null,
+        releaseURL: null,
+      },
+      data: confirmed
+        ? {
+            state: 'PUBLISHED',
+            releaseId: result.release,
+            releaseURL: result.permalink,
+            publishedAt: result.publishedAt,
+            note: null,
+            error: null,
+          }
+        : { note },
+    });
+    if (write.count !== 1) hold('calendar changed during reconciliation');
   }
 }

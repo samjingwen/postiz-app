@@ -164,6 +164,10 @@ export class PostActivity {
 
   @ActivityMethod()
   async updatePost(id: string, postId: string, releaseURL: string) {
+    if (reserved(id)) {
+      await this._postService.direct.acknowledge(id, postId, releaseURL);
+      return;
+    }
     await this._postService.updatePost(id, postId, releaseURL);
   }
 
@@ -599,6 +603,10 @@ export class PostActivity {
 
   @ActivityMethod()
   async changeState(id: string, state: State, err?: any, body?: any) {
+    if (reserved(id)) {
+      if (state === 'ERROR') await this._postService.direct.workflowError(id);
+      return;
+    }
     await this._postService.changeState(id, state, err, body);
   }
 

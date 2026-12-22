@@ -206,6 +206,12 @@ export class DirectDelivery {
   async formats(org: string, id: string) {
     return pins(await this.channel(org, id)).map((p) => p.format);
   }
+  acknowledge(id: string, release: string, url: string) {
+    return this.repository.acknowledge(id, release, url);
+  }
+  workflowError(id: string) {
+    return this.repository.workflowError(id);
+  }
   async validate(org: string, body: Input, preview = false) {
     if (!Array.isArray(body?.posts)) return false;
     for (const post of body.posts) {

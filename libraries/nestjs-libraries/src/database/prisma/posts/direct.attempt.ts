@@ -3,6 +3,7 @@ import { Injectable } from '@nestjs/common';
 import { DeliveryOwner } from '@postiz/delivery-store';
 import { Booking, DirectClaims } from './direct.claims';
 import { hold } from './direct.approval';
+import { DirectRepository } from './direct.repository';
 
 type Session = { id: string; versioned: boolean };
 type Progress =
@@ -44,7 +45,39 @@ const transferLeaseMs = 120_000;
 
 @Injectable()
 export class DirectAttempt {
-  constructor(private readonly claims: DirectClaims) {}
+  constructor(
+    private readonly claims: DirectClaims,
+    private readonly calendar: DirectRepository
+  ) {}
+
+  async calendarStep(
+    booking: Booking,
+    limits: Limit,
+    ops: UploadOperations,
+    readsOnly = false
+  ) {
+    try {
+      await this.step(booking, limits, ops, readsOnly);
+    } catch {
+      // The failed call may have committed. Only a durable phase can tell
+      // the next activity which operation, if any, is still permitted.
+      const current = await this.claims.owner(booking);
+      if (current.phase !== 'reserved') await this.calendar.reflect(current);
+      hold('delivery interrupted; reconcile the existing calendar entry');
+    }
+    const current = await this.claims.owner(booking);
+    await this.calendar.reflect(current);
+    return current.phase === 'confirmed'
+      ? {
+          status: 'completed' as const,
+          postId: current.release,
+          releaseURL: current.permalink,
+        }
+      : {
+          status: 'pending' as const,
+          pendingData: { directDraft: booking.draft },
+        };
+  }
 
   private async check(limits: Limit, ops: UploadOperations) {
     if (

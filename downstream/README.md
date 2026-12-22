@@ -53,6 +53,23 @@ Existing hosted drafts retain their transport, and the database reserves the ori
 Keep the ledger available during a provider pause.
 Disable new direct enrollments separately and quarantine outstanding attempts before reverting to a stock worker.
 
+## Reconcile an interrupted attempt
+
+Use the original calendar entry and its saved revision throughout recovery.
+The calendar note identifies a transfer or publication whose outcome is unresolved.
+Do not duplicate the draft, clear its marker, replace a grant or attach a public URL to force a retry.
+
+The read-only path calls `DirectAttempt.calendarStep` with `readsOnly` set to `true`.
+It may read the platform and record matching evidence locally.
+It cannot create a session, send video bytes or publish.
+An interrupted start without a session ID stays on hold.
+After a transfer, only a provider-confirmed higher offset for that session may permit a later authorized resume.
+Once publication intent exists, recovery can only request evidence of that publication.
+Conflicting identities, wrong media types or missing evidence leave the existing attempt unresolved.
+A committed provider receipt can repair a failed calendar write without a second publication.
+Keep unresolved records for operator review.
+Provider qualification and the release rollout remain separate gates.
+
 ## Updating the fork
 
 `origin` is the fork.
