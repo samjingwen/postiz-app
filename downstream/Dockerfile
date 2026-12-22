@@ -10,7 +10,7 @@ ENV NEXT_TELEMETRY_DISABLED=1 \
     PRISMA_GENERATE_SKIP_AUTOINSTALL=1 \
     PRISMA_SCHEMA_ENGINE_BINARY=/root/.cache/prisma/master/173f8d54f8d52e692c7e27e72a88314ec7aeff60/linux-arm64-openssl-3.0.x/schema-engine \
     PRISMA_QUERY_ENGINE_LIBRARY=/app/node_modules/.prisma/client/libquery_engine-linux-arm64-openssl-3.0.x.so.node \
-    NODE_OPTIONS=--max-old-space-size=2624 \
+    NODE_OPTIONS=--max-old-space-size=2880 \
     RAYON_NUM_THREADS=2
 COPY package.json pnpm-lock.yaml ./
 RUN --network=none node -e "const fs=require('fs'),hash=require('crypto').createHash('sha256'); if (process.arch!=='arm64'||hash.update(fs.readFileSync('pnpm-lock.yaml')).digest('hex')!=='c0ff156f1a4606cc655bef3179866471840c60b7fd76c25c0979207f09a82278') throw Error('Review upstream dependencies')"
@@ -21,9 +21,13 @@ COPY apps/ ./apps/
 # Run the same Nest entrypoints directly. The two nested pnpm processes
 # and cross-env would otherwise occupy memory throughout each compilation.
 WORKDIR /app/apps/backend
-RUN --network=none NODE_ENV=production node /app/node_modules/@nestjs/cli/bin/nest.js build
+# No declaration files or incremental build graph are needed for these
+# runtime applications. Preserve type checking and the Nest path transformer.
+COPY downstream/compiler/tsconfig.release.json ./
+RUN --network=none NODE_ENV=production node /app/node_modules/@nestjs/cli/bin/nest.js build --path tsconfig.release.json
 WORKDIR /app/apps/orchestrator
-RUN --network=none NODE_ENV=production node /app/node_modules/@nestjs/cli/bin/nest.js build
+COPY downstream/compiler/tsconfig.release.json ./
+RUN --network=none NODE_ENV=production node /app/node_modules/@nestjs/cli/bin/nest.js build --path tsconfig.release.json
 WORKDIR /app
 ENV NEXT_PUBLIC_LOCAL_SOURCE=1
 RUN --network=none pnpm run build:frontend
