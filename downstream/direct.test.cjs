@@ -1558,6 +1558,60 @@ test('Page Stories use fresh footage, separate approval, a verified companion an
   }
 });
 
+function igProof() {
+  return {
+    native: ig.native,
+    account: 'business',
+    login: 'business',
+    grantType: 'page',
+    compatibleGrant: true,
+    linkedPage: '77701',
+    selectedPage: '77701',
+    linkedAccount: ig.native,
+    publishingAuthorized: true,
+    tasks: ['CREATE_CONTENT'],
+    businessManaged: false,
+    disclosureSupported: true,
+    scopes: ['pages_show_list', 'pages_read_engagement', 'instagram_basic', 'instagram_content_publish'],
+    quota: { checkedAt: Date.now(), limit: 50, used: 3 },
+  };
+}
+test('Instagram checks the login product, grant, linked account, roles, current quota and disclosure', () => {
+  const { instagramEligibility: check } = load(`${lib}/integrations/social/instagram.direct`);
+  const proof = igProof();
+  assert.equal(check({ pin: ig, proof }).used, 3);
+  for (const invalid of [
+    { login: 'standalone' },
+    { login: 'facebook' },
+    { compatibleGrant: false },
+    { grantType: 'system' },
+    { linkedPage: 'other' },
+    { selectedPage: undefined },
+    { linkedAccount: '77702' },
+    { account: 'personal' },
+    { publishingAuthorized: false },
+    { businessManaged: true },
+    { businessManaged: undefined },
+    { tasks: [] },
+    { scopes: proof.scopes.slice(1) },
+    { quota: undefined },
+    { quota: { ...proof.quota, used: 50 } },
+    { quota: { ...proof.quota, checkedAt: Date.now() - 61000 } },
+    { disclosureSupported: false },
+  ]) {
+    assert.throws(() => check({ pin: ig, proof: { ...proof, ...invalid } }), /held/);
+  }
+  const creator = { ...ig, account: 'creator' };
+  assert.ok(check({ pin: creator, proof: { ...proof, account: 'creator', tasks: ['MANAGE'] } }));
+  assert.throws(
+    () => check({ pin: { ...creator, format: 'story' }, proof: { ...proof, account: 'creator' } }),
+    /professional/
+  );
+  assert.ok(
+    check({ pin: ig, proof: { ...proof, businessManaged: true, scopes: [...proof.scopes, 'ads_read'] } })
+  );
+});
+
 test('composer opts in explicitly, retains a held choice and locks saved drafts', async () => {
   const { JSDOM } = load('jsdom');
   const dom = new JSDOM('<!doctype html><html><body></body></html>');

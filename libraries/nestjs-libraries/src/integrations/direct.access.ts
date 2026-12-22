@@ -31,9 +31,12 @@ export interface AccessCheck {
     login?: 'facebook' | 'business' | 'standalone';
     grantType?: 'page' | 'user' | 'system';
     linkedPage?: string;
+    selectedPage?: string;
+    linkedAccount?: string;
+    compatibleGrant?: boolean;
+    publishingAuthorized?: boolean;
     businessManaged?: boolean;
     unusedFootage?: boolean;
-    companionApproved?: boolean;
   }>;
 }
 
