@@ -1,3 +1,4 @@
+// Modified 2026-12-22: opt-in direct video delivery (AGPL-3.0-only).
 import {
   IsBoolean,
   IsIn,
@@ -101,6 +102,10 @@ export const FACEBOOK_PRESETS: FacebookPreset[] = [
 ];
 
 export class FacebookDto {
+  @ValidateIf((o) => o.direct_upload !== undefined)
+  @IsIn(['v1'])
+  direct_upload?: 'v1';
+
   @JSONSchema({
     description:
       'Link to attach as a preview card (image, title, domain), used only for text posts without media. A URL inside the content alone shows as plain text with no card',

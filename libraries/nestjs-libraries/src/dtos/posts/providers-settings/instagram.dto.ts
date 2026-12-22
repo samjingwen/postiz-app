@@ -1,3 +1,4 @@
+// Modified 2026-12-22: opt-in direct video delivery (AGPL-3.0-only).
 import { Type } from 'class-transformer';
 import {
   IsArray,
@@ -9,6 +10,7 @@ import {
   Max,
   Min,
   ValidateNested,
+  ValidateIf,
   IsOptional,
 } from 'class-validator';
 import { JSONSchema } from 'class-validator-jsonschema';
@@ -51,6 +53,10 @@ export class InstagramAudio {
   video_volume?: number;
 }
 export class InstagramDto {
+  @ValidateIf((o) => o.direct_upload !== undefined)
+  @IsIn(['v1'])
+  direct_upload?: 'v1';
+
   @IsIn(['post', 'story'])
   @IsDefined()
   post_type: 'post' | 'story';

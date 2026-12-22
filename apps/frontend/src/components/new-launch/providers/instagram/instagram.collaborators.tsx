@@ -1,4 +1,6 @@
+// Modified 2026-12-22: opt-in direct video delivery (AGPL-3.0-only).
 'use client';
+import { DirectUpload } from '../direct-upload';
 
 import {
   PostComment,
@@ -48,6 +50,7 @@ const InstagramCollaborators: FC<{
   const isFacebookLogin = integration?.identifier === 'instagram';
   return (
     <>
+      <DirectUpload />
       <Select
         label="Post Type"
         {...register('post_type', {

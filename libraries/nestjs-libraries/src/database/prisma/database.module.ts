@@ -1,3 +1,4 @@
+// Modified 2026-12-22: opt-in direct video delivery (AGPL-3.0-only).
 import { Global, Module } from '@nestjs/common';
 import { PrismaRepository, PrismaService, PrismaTransaction } from './prisma.service';
 import { OrganizationRepository } from '@gitroom/nestjs-libraries/database/prisma/organizations/organization.repository';
@@ -61,12 +62,16 @@ import { ErrorsService } from '@gitroom/nestjs-libraries/database/prisma/errors/
 import { AdminStatsRepository } from '@gitroom/nestjs-libraries/database/prisma/admin-stats/admin-stats.repository';
 import { AdminStatsService } from '@gitroom/nestjs-libraries/database/prisma/admin-stats/admin-stats.service';
 
+import { DirectDelivery } from '@gitroom/nestjs-libraries/database/prisma/posts/direct';
+import { DirectRepository } from '@gitroom/nestjs-libraries/database/prisma/posts/direct.repository';
 @Global()
 @Module({
   imports: [],
   controllers: [],
   providers: [
     PrismaService,
+    DirectRepository,
+    DirectDelivery,
     PrismaRepository,
     PrismaTransaction,
     UsersService,

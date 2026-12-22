@@ -1,0 +1,338 @@
+// AGPL-3.0-only. Local Postiz change, 2026-12-22.
+import { BadRequestException, Injectable } from '@nestjs/common';
+import { CreationMethod, Integration, Post } from '@prisma/client';
+import { Channel, DirectRepository } from './direct.repository';
+import { BadBody } from '@gitroom/nestjs-libraries/integrations/social.abstract';
+import type { CreatePostDto } from '@gitroom/nestjs-libraries/dtos/posts/create.post.dto';
+
+export type Pin = {
+  workspace: string;
+  connection: string;
+  native: string;
+  platform: 'facebook' | 'instagram';
+  account: 'page' | 'business' | 'creator';
+  format: 'reel' | 'story';
+  brand: string;
+};
+type Input = Record<string, any>;
+const identifier = (v: unknown) =>
+  typeof v === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(v);
+const allowed = (row: Input, keys: string[]) =>
+  !!row &&
+  typeof row === 'object' &&
+  !Array.isArray(row) &&
+  Object.keys(row).every((key) => keys.includes(key) || row[key] === undefined);
+function requireValid(ok: unknown, message: string): asserts ok {
+  if (!ok) throw new BadRequestException(`Direct upload held: ${message}`);
+}
+
+// Primary keys are generated here. Neither a settings edit nor a disabled
+// feature flag can turn a direct id into a hosted post, even during replay.
+export function reserved(id: unknown): boolean {
+  return typeof id === 'string' && id.startsWith('mdv_');
+}
+export function rejectDirect(id: unknown) {
+  requireValid(!reserved(id), 'this action cannot modify an enrolled draft');
+}
+function marked(settings: any) {
+  if (typeof settings === 'string') {
+    try {
+      settings = JSON.parse(settings);
+    } catch {
+      return settings.includes('direct_upload');
+    }
+  }
+  return (
+    settings != null &&
+    Object.prototype.hasOwnProperty.call(settings, 'direct_upload')
+  );
+}
+export function directJob(channel: Input, posts: Input[]) {
+  return (
+    reserved(channel?.directDraft) ||
+    posts.some(
+      (p) =>
+        reserved(p?.id) ||
+        reserved(p?.group) ||
+        reserved(p?.directDraft) ||
+        marked(p?.settings)
+    )
+  );
+}
+
+function pins(channel: Channel): Pin[] {
+  if (
+    !channel ||
+    channel.deletedAt ||
+    channel.disabled ||
+    channel.refreshNeeded ||
+    channel.inBetweenSteps
+  )
+    return [];
+  const config = process.env.POSTIZ_DIRECT_V1;
+  if (!config) return [];
+  let items: Pin[];
+  try {
+    items = JSON.parse(config);
+  } catch {
+    return [];
+  }
+  if (
+    !Array.isArray(items) ||
+    items.length > 256 ||
+    !items.every(
+      (p) =>
+        allowed(p, [
+          'workspace',
+          'connection',
+          'native',
+          'platform',
+          'account',
+          'brand',
+          'format',
+        ]) &&
+        [p.workspace, p.connection, p.brand].every(identifier) &&
+        typeof p.native === 'string' &&
+        /^[1-9][0-9]{1,30}$/.test(p.native) &&
+        (p.format === 'reel' || p.format === 'story') &&
+        (p.platform === 'facebook'
+          ? p.account === 'page'
+          : p.platform === 'instagram' &&
+            (p.account === 'business' ||
+              (p.account === 'creator' && p.format === 'reel')))
+    )
+  )
+    return [];
+  const rows = items.filter(
+    (p) => p.workspace === channel.organizationId && p.connection === channel.id
+  );
+  if (
+    rows.some(
+      (p) =>
+        p.native !== channel.internalId ||
+        p.platform !== channel.providerIdentifier ||
+        p.brand !== rows[0].brand ||
+        p.account !== rows[0].account
+    ) ||
+    new Set(rows.map((p) => p.format)).size !== rows.length
+  )
+    return [];
+  return rows;
+}
+
+function checkSettings(channel: Channel, settings: Input) {
+  requireValid(
+    settings?.direct_upload === 'v1',
+    'unsupported or missing version'
+  );
+  const format =
+    settings.post_type === 'story'
+      ? 'story'
+      : settings.post_type === 'post'
+      ? 'reel'
+      : null;
+  const pin = pins(channel).find((p) => p.format === format);
+  requireValid(pin, 'connection or format disabled');
+  requireValid(
+    (settings.__type === undefined || settings.__type === pin.platform) &&
+      typeof settings.made_with_ai === 'boolean',
+    'check the provider and disclosure'
+  );
+  const empty: Input =
+    pin.platform === 'facebook'
+      ? { url: '', title: '', text_format_preset_id: '' }
+      : {
+          is_trial_reel: false,
+          paid_partnership: false,
+          collaborators: [],
+          audio: null,
+        };
+  for (const [key, value] of Object.entries(settings)) {
+    if (
+      ['__type', 'direct_upload', 'post_type', 'made_with_ai'].includes(key) ||
+      value === undefined
+    )
+      continue;
+    requireValid(
+      Object.prototype.hasOwnProperty.call(empty, key) &&
+        JSON.stringify(empty[key]) === JSON.stringify(value),
+      'unsupported provider settings'
+    );
+  }
+  return pin;
+}
+function checkValue(value: Input) {
+  requireValid(
+    allowed(value, ['content', 'delay', 'image']) &&
+      typeof value.content === 'string' &&
+      !value.delay &&
+      Array.isArray(value.image) &&
+      value.image.length === 1,
+    'use a single new video without comments'
+  );
+  const media = value.image[0];
+  requireValid(
+    allowed(media, ['id', 'path', 'alt', 'thumbnail', 'thumbnailTimestamp']) &&
+      identifier(media.id) &&
+      typeof media.path === 'string' &&
+      media.path.endsWith('.mp4') &&
+      !media.alt &&
+      !media.thumbnail &&
+      media.thumbnailTimestamp == null,
+    'use one MP4 without a cover'
+  );
+  return media;
+}
+
+@Injectable()
+export class DirectDelivery {
+  constructor(private readonly repository: DirectRepository) {}
+  private channel(organizationId: string, id: string) {
+    requireValid(
+      identifier(id) && identifier(organizationId),
+      'invalid connection'
+    );
+    return this.repository.channel(organizationId, id);
+  }
+  async formats(org: string, id: string) {
+    return pins(await this.channel(org, id)).map((p) => p.format);
+  }
+  async validate(org: string, body: Input, preview = false) {
+    if (!Array.isArray(body?.posts)) return false;
+    for (const post of body.posts) {
+      rejectDirect(post?.group);
+      if (Array.isArray(post?.value))
+        for (const item of post.value) rejectDirect(item?.id);
+    }
+    if (!body.posts.some((post: Input) => marked(post?.settings))) return false;
+    requireValid(
+      body.type === 'draft' &&
+        body.posts.length === 1 &&
+        !body.inter &&
+        !body.order &&
+        !body.republish &&
+        (preview ||
+          (body.shortLink === false &&
+            Array.isArray(body.tags) &&
+            !body.tags.length)),
+      'save one new draft without repeats, tags or link shortening'
+    );
+    const post = body.posts[0];
+    requireValid(
+      !post.group &&
+        !post.automationId &&
+        Array.isArray(post.value) &&
+        post.value.length === 1,
+      'use a new draft with no automation'
+    );
+    checkValue(post.value[0]);
+    checkSettings(await this.channel(org, post.integration?.id), post.settings);
+    return true;
+  }
+  async create(
+    org: string,
+    body: CreatePostDto,
+    creationMethod: CreationMethod
+  ) {
+    const [post] = body.posts;
+    const [value] = post.value;
+    const date = post.date || body.date;
+    const publishDate = new Date(
+      /(Z|[+-]\d\d:\d\d)$/.test(date) ? date : date + 'Z'
+    );
+    requireValid(Number.isFinite(publishDate.getTime()), 'invalid UTC date');
+    const media = checkValue(value);
+    const row = await this.repository.create(
+      {
+        organizationId: org,
+        integrationId: post.integration.id,
+        publishDate,
+        creationMethod,
+        content: value.content,
+        settings: JSON.stringify(post.settings),
+        image: JSON.stringify(value.image),
+      },
+      media
+    );
+    requireValid(row, 'attachment unavailable in this workspace');
+    return [{ postId: row.id, integration: row.integrationId }];
+  }
+  async reference(organizationId: string, id: string) {
+    const draft = await this.repository.reference(organizationId, id);
+    if (!draft) return null;
+    // Allowlist the workflow fields. Do not pass the Prisma row or credentials.
+    return {
+      ...draft,
+      settings: '{}',
+      integration: { ...draft.integration, directDraft: id },
+    };
+  }
+  async changeStatus(org: string, id: string, status: 'draft' | 'schedule') {
+    requireValid(
+      status === 'draft',
+      'independent approval required before scheduling'
+    );
+    const result = await this.repository.cancel(org, id);
+    requireValid(result.count === 1, 'no scheduled draft to cancel');
+    return { id, state: 'DRAFT' as const };
+  }
+  async dispatch(
+    channel: Integration,
+    posts: Post[],
+    pending: boolean
+  ): Promise<never> {
+    try {
+      const id = posts[0]?.id;
+      requireValid(
+        pending &&
+          posts.length === 1 &&
+          reserved(id) &&
+          (channel as Input).directDraft === id,
+        'invalid workflow reference'
+      );
+      requireValid(
+        identifier(channel.organizationId) &&
+          identifier(channel.id) &&
+          id.startsWith('mdv_1_'),
+        'invalid workspace, connection or enrollment version'
+      );
+      const draft = await this.repository.current(
+        channel.organizationId,
+        channel.id,
+        id
+      );
+      requireValid(
+        draft && draft.id === draft.group && draft.state === 'QUEUE',
+        'inactive draft'
+      );
+      requireValid(
+        draft.integration.providerIdentifier === channel.providerIdentifier &&
+          draft.integration.organizationId === draft.organizationId &&
+          !draft.automationId &&
+          !draft.intervalInDays &&
+          !draft.parentPostId &&
+          !draft.releaseId &&
+          !draft.publishedAt,
+        'draft no longer eligible'
+      );
+      checkSettings(draft.integration, JSON.parse(draft.settings || '{}'));
+      checkValue({
+        content: draft.content,
+        delay: draft.delay,
+        image: JSON.parse(draft.image || '[]'),
+      });
+    } catch (error) {
+      const message =
+        error instanceof BadRequestException
+          ? error.message
+          : 'Direct upload held: invalid draft';
+      throw new BadBody('direct', '{}', '{}', message);
+    }
+    throw new BadBody(
+      'direct',
+      '{}',
+      '{}',
+      'Direct upload held: provider not qualified'
+    );
+  }
+}

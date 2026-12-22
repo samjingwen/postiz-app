@@ -1,3 +1,4 @@
+// Modified 2026-12-22: opt-in direct video delivery (AGPL-3.0-only).
 import {
   BadRequestException,
   Body,
@@ -152,6 +153,7 @@ export class PublicIntegrationsController {
     @Body() rawBody: any
   ) {
     Sentry.metrics.count('public_api-request', 1);
+    await this._postsService.direct.validate(org.id, rawBody);
     const body = await this._postsService.mapTypeToPost(
       {
         ...rawBody,

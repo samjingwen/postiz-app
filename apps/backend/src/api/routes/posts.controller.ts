@@ -1,3 +1,4 @@
+// Modified 2026-12-22: opt-in direct video delivery (AGPL-3.0-only).
 import {
   Body,
   Controller,
@@ -210,11 +211,17 @@ export class PostsController {
     return this._postsService.getPost(org.id, id);
   }
 
+  @Get('/direct-upload/:id')
+  directFormats(@GetOrgFromRequest() org: Organization, @Param('id') id: string) {
+    return this._postsService.direct.formats(org.id, id);
+  }
+
   @Post('/valid')
   async validatePosts(
     @GetOrgFromRequest() org: Organization,
     @Body() rawBody: any
   ) {
+    await this._postsService.direct.validate(org.id, rawBody, true);
     return this._postsService.validatePosts(org.id, rawBody?.posts || []);
   }
 
@@ -224,6 +231,7 @@ export class PostsController {
     @GetOrgFromRequest() org: Organization,
     @Body() rawBody: any
   ) {
+    await this._postsService.direct.validate(org.id, rawBody);
     // Server-side validation — never trust the client to have validated.
     const validation = await this._postsService.validatePosts(
       org.id,

@@ -1,3 +1,4 @@
+// Modified 2026-12-22: opt-in direct video delivery (AGPL-3.0-only).
 import { Injectable } from '@nestjs/common';
 import {
   Activity,
@@ -34,6 +35,7 @@ import {
   PublishedWithError,
   RefreshToken,
 } from '@gitroom/nestjs-libraries/integrations/social.abstract';
+import { directJob, reserved } from '@gitroom/nestjs-libraries/database/prisma/posts/direct';
 
 // Drops fields the workflow and downstream activities never read — biggest wins are `error` (grows per retry) and `childrenPost` (Prisma side-loads it on every recursive row).
 function slimPost(post: any) {
@@ -175,6 +177,9 @@ export class PostActivity {
         return false;
       }
     }
+    if (reserved(postId)) {
+      return this._postService.direct.reference(orgId, postId);
+    }
     const post = await this._postService.getPostById(postId, orgId);
     if (post.deletedAt) {
       return false;
@@ -194,6 +199,10 @@ export class PostActivity {
       }
     }
 
+    if (reserved(postId)) {
+      const ref = await this._postService.direct.reference(orgId, postId);
+      return ref ? [ref] : [];
+    }
     const getPosts = await this._postService.getPostsRecursively(
       postId,
       true,
@@ -225,6 +234,9 @@ export class PostActivity {
     integration: Integration,
     posts: Post[]
   ) {
+    if (directJob(integration, posts)) {
+      throw new BadBody('direct', '{}', '{}', 'Direct comments are disabled');
+    }
     integration = await this._integrationService.decryptTokens(integration);
 
     // kept only for in-flight postWorkflowV108 runs, which set a
@@ -391,6 +403,9 @@ export class PostActivity {
     posts: Post[],
     allowPending: boolean
   ) {
+    if (directJob(integration, posts)) {
+      return this._postService.direct.dispatch(integration, posts, allowPending);
+    }
     // The channel still holds the account id of the login step: no page was
     // selected, so the platform would reject the post. Thrown as BadBody so
     // every workflow version - frozen once on main - fails the post with this
@@ -522,6 +537,9 @@ export class PostActivity {
 
   @ActivityMethod()
   async checkPostStatus(integration: Integration, pendingData: any) {
+    if (directJob(integration, [pendingData])) {
+      throw new BadBody('direct', '{}', '{}', 'Direct delivery held');
+    }
     integration = await this._integrationService.decryptTokens(integration);
     const getIntegration = this._integrationManager.getSocialIntegration(
       integration.providerIdentifier
@@ -534,6 +552,9 @@ export class PostActivity {
 
   @ActivityMethod()
   async finalizePost(integration: Integration, pendingData: any) {
+    if (directJob(integration, [pendingData])) {
+      throw new BadBody('direct', '{}', '{}', 'Direct delivery held');
+    }
     integration = await this._integrationService.decryptTokens(integration);
     const getIntegration = this._integrationManager.getSocialIntegration(
       integration.providerIdentifier

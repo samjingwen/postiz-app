@@ -5,6 +5,22 @@ dist
 tmp
 /out-tsc
 .env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.sqlite*
+*.dump
+*.mp4
+*.mov
+*.srt
+*.vtt
+/uploads/
+/downstream/private/
+/downstream/*.json
+/downstream/*.log
 .apple
 # dependencies
 node_modules

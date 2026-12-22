@@ -1,3 +1,4 @@
+// Modified 2026-12-22: opt-in direct video delivery (AGPL-3.0-only).
 import {
   BadRequestException,
   Injectable,
@@ -62,6 +63,7 @@ import { CreatePublicCommentDto } from '@gitroom/nestjs-libraries/dtos/comments/
 import { countLength } from '@gitroom/helpers/utils/count.length';
 import { AutomationService } from '@gitroom/nestjs-libraries/database/prisma/automations/automation.service';
 
+import { DirectDelivery, rejectDirect, reserved } from '@gitroom/nestjs-libraries/database/prisma/posts/direct';
 type PostWithConditionals = Post & {
   integration?: Integration;
   childrenPost: Post[];
@@ -71,6 +73,7 @@ type PostWithConditionals = Post & {
 export class PostsService {
   private storage = UploadFactory.createStorage();
   constructor(
+    readonly direct: DirectDelivery,
     private _postRepository: PostsRepository,
     private _integrationManager: IntegrationManager,
     private _integrationService: IntegrationService,
@@ -91,6 +94,7 @@ export class PostsService {
   }
 
   updatePost(id: string, postId: string, releaseURL: string) {
+    rejectDirect(id);
     return this._postRepository.updatePost(id, postId, releaseURL);
   }
 
@@ -108,6 +112,7 @@ export class PostsService {
     releaseId: string,
     releaseURL: string
   ) {
+    rejectDirect(id);
     return this._postRepository.updateResolvedRelease(
       id,
       orgId,
@@ -191,6 +196,7 @@ export class PostsService {
   }
 
   async updateReleaseId(orgId: string, postId: string, releaseId: string) {
+    rejectDirect(postId);
     const post = await this._postRepository.getPostById(postId, orgId);
 
     // the URL is a bonus: connecting must not fail when it cannot be fetched
@@ -1235,6 +1241,9 @@ export class PostsService {
     creationMethod: CreationMethod,
     keepGroup = false
   ): Promise<any[]> {
+    if (await this.direct.validate(orgId, body)) {
+      return this.direct.create(orgId, body, creationMethod);
+    }
     const postList = [];
     const batchId = uuidv4();
 
@@ -1349,6 +1358,7 @@ export class PostsService {
     settings: Record<string, any>,
     creationMethod: CreationMethod
   ) {
+    rejectDirect(postId);
     return this.updateUnpublishedPost(
       orgId,
       postId,
@@ -1365,6 +1375,7 @@ export class PostsService {
     attachments: MediaDto[],
     creationMethod: CreationMethod
   ) {
+    rejectDirect(postId);
     return this.updateUnpublishedPost(
       orgId,
       postId,
@@ -1528,6 +1539,9 @@ export class PostsService {
     id: string,
     status: 'draft' | 'schedule'
   ) {
+    if (reserved(id)) {
+      return this.direct.changeStatus(orgId, id, status);
+    }
     const getPostById = await this._postRepository.getPostById(id, orgId);
     if (!getPostById) {
       throw new BadRequestException('Post not found');
@@ -1554,6 +1568,7 @@ export class PostsService {
     date: string,
     action: 'schedule' | 'update' = 'schedule'
   ) {
+    rejectDirect(id);
     const getPostById = await this._postRepository.getPostById(id, orgId);
     const queued = getPostById.state === 'QUEUE';
 

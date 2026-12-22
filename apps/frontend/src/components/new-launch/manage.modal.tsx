@@ -1,3 +1,4 @@
+// Modified 2026-12-22: opt-in direct video delivery (AGPL-3.0-only).
 'use client';
 
 import React, {
@@ -745,6 +746,15 @@ export const ManageModal: FC<AddEditModalProps> = (props) => {
         };
       });
 
+      const direct = posts.some((p: any) => p.settings.direct_upload !== undefined);
+      if (direct && !existingData.integration && !existingData.group) {
+        // The editor assigns temporary ids, even to unsaved content.
+        for (const row of posts) {
+          delete row.group;
+          for (const item of row.value) delete item.id;
+        }
+      }
+
       if (!dummy) {
         const validResponse = await fetch('/posts/valid', {
           method: 'POST',
@@ -840,7 +850,7 @@ export const ManageModal: FC<AddEditModalProps> = (props) => {
 
       let shortLink = false;
 
-      if (!dummy && shortlinkPreference !== 'NO') {
+      if (!dummy && !direct && shortlinkPreference !== 'NO') {
         const shortLinkUrl = await (
           await fetch('/posts/should-shortlink', {
             method: 'POST',

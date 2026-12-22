@@ -1,4 +1,6 @@
+// Modified 2026-12-22: opt-in direct video delivery (AGPL-3.0-only).
 'use client';
+import { DirectUpload } from '../direct-upload';
 
 import {
   PostComment,
@@ -51,6 +53,7 @@ export const FacebookSettings = () => {
 
   return (
     <>
+      <DirectUpload />
       <div className="pt-[20px]">
         <Select
           label="Post Type"
