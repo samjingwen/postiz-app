@@ -10,7 +10,7 @@ ENV NEXT_TELEMETRY_DISABLED=1 \
     PRISMA_GENERATE_SKIP_AUTOINSTALL=1 \
     PRISMA_SCHEMA_ENGINE_BINARY=/root/.cache/prisma/master/173f8d54f8d52e692c7e27e72a88314ec7aeff60/linux-arm64-openssl-3.0.x/schema-engine \
     PRISMA_QUERY_ENGINE_LIBRARY=/app/node_modules/.prisma/client/libquery_engine-linux-arm64-openssl-3.0.x.so.node \
-    NODE_OPTIONS=--max-old-space-size=2880 \
+    NODE_OPTIONS=--max-old-space-size=3072 \
     RAYON_NUM_THREADS=2
 COPY package.json pnpm-lock.yaml ./
 RUN --network=none node -e "const fs=require('fs'),hash=require('crypto').createHash('sha256'); if (process.arch!=='arm64'||hash.update(fs.readFileSync('pnpm-lock.yaml')).digest('hex')!=='c0ff156f1a4606cc655bef3179866471840c60b7fd76c25c0979207f09a82278') throw Error('Review upstream dependencies')"

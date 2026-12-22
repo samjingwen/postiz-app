@@ -96,8 +96,8 @@ def main() -> None:
             "--pull=false",
             "--progress=plain",
             # Keep compilation from swapping out a colocated scheduler.
-            "--resource=memory=3200m",
-            "--resource=memory-swap=3200m",
+            "--resource=memory=3424m",
+            "--resource=memory-swap=3424m",
             "--resource=cpu-quota=100000",
             f"--build-arg=REVISION={revision}",
             "--file=downstream/Dockerfile",
