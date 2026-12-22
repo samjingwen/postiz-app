@@ -6,7 +6,7 @@ import {
   CustomVariables,
   useExtensionConnect,
 } from '@gitroom/frontend/components/launches/add.provider.component';
-import { FC, useCallback, useEffect, useMemo, useState } from 'react';
+import { FC, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { capitalize, groupBy, orderBy } from 'lodash';
 import { CalendarWeekProvider } from '@gitroom/frontend/components/launches/calendar.context';
 import { Filters } from '@gitroom/frontend/components/launches/filters';
@@ -18,6 +18,7 @@ import { Menu } from '@gitroom/frontend/components/launches/menu/menu';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { Integration } from '@prisma/client';
 import ImageWithFallback from '@gitroom/react/helpers/image.with.fallback';
+import SafeImage from '@gitroom/react/helpers/safe.image';
 import {
   isBrandMark,
   PlatformIcon,
@@ -153,7 +154,7 @@ const EditGroupNameModal: FC<{
     }
     resolve(groupName);
     close();
-  }, [groupName, id]);
+  }, [groupName, id, close, fetch, resolve, t, toaster]);
   return (
     <div>
       <Input
@@ -245,7 +246,7 @@ export const MenuGroupComponent: FC<
       await mutate();
       toaster.show(t('group_updated', 'Group Updated'), 'success');
     },
-    [group.name, group.id, mutate, modals, t]
+    [group.name, group.id, mutate, modals, t, toaster]
   );
   const changeOpenClose = useCallback(
     (e: any) => {
@@ -253,7 +254,7 @@ export const MenuGroupComponent: FC<
       localStorage.setItem(group.name + '_isOpen', isOpen ? '0' : '1');
       e.stopPropagation();
     },
-    [isOpen]
+    [isOpen, group.name]
   );
   const [collectedProps, drop] = useDrop(() => ({
     accept: 'menu',
@@ -537,7 +538,7 @@ export const LaunchesComponent = () => {
       });
       mutate();
     },
-    [integrations]
+    [integrations, fetch, mutate]
   );
   const sortedIntegrations = useMemo(() => {
     return orderBy(
@@ -572,14 +573,14 @@ export const LaunchesComponent = () => {
     if (shouldReload) {
       setReload(false);
     }
-  }, []);
+  }, [mutate]);
   const continueIntegration = useCallback(
     (integration: any) => async () => {
       router.push(
         `/launches?added=${integration.identifier}&continue=${integration.id}`
       );
     },
-    []
+    [router]
   );
   const extensionConnect = useExtensionConnect();
   const refreshChannel = useCallback(
@@ -629,12 +630,14 @@ export const LaunchesComponent = () => {
         ).json();
         window.location.href = url;
       },
-    []
+    [extensionConnect, fetch, modal, router, t]
   );
+  const handledInitialCallback = useRef(false);
   useEffect(() => {
-    if (typeof window === 'undefined') {
+    if (typeof window === 'undefined' || handledInitialCallback.current) {
       return;
     }
+    handledInitialCallback.current = true;
     if (search.get('msg')) {
       toast.show(search.get('msg')!, 'success');
       window?.opener?.postMessage(
@@ -658,7 +661,7 @@ export const LaunchesComponent = () => {
     if (window.opener) {
       window.close();
     }
-  }, []);
+  }, [fireEvents, search, t, toast]);
   if (isLoading || reload) {
     return (
       <div className="bg-newBgColorInner p-[20px] flex flex-1 flex-col gap-[15px] transition-all items-center justify-center">
@@ -756,7 +759,7 @@ export const LaunchesComponent = () => {
                 (collapseMenu === '0' || channelsOpen) && (
                   <div className="flex-1 max-h-[500px] justify-center items-center flex">
                     <div className="flex flex-col gap-[12px] text-center">
-                      <img
+                      <SafeImage
                         src={
                           mode === 'dark'
                             ? '/no-channels.svg'

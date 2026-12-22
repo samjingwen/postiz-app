@@ -151,7 +151,7 @@ export const ManageModal: FC<AddEditModalProps> = (props) => {
 
       setDate(newDate);
     },
-    [channelDate, current]
+    [channelDate, current, setChannelDate, setDate]
   );
 
   // the date sheet applies its changes only on save
@@ -199,7 +199,7 @@ export const ManageModal: FC<AddEditModalProps> = (props) => {
     if (hide) {
       setHide(false);
     }
-  }, [hide]);
+  }, [hide, setHide]);
 
   const currentIntegrationText = useMemo(() => {
     if (current === 'global') {
@@ -247,7 +247,7 @@ export const ManageModal: FC<AddEditModalProps> = (props) => {
         </div>
       </div>
     );
-  }, [current]);
+  }, [current, integrations, t]);
 
   const changeCustomer = useCallback(
     (customer: string) => {
@@ -261,7 +261,7 @@ export const ManageModal: FC<AddEditModalProps> = (props) => {
         }))
       );
     },
-    [integrations]
+    [integrations, setSelectedIntegrations]
   );
 
   const askClose = useCallback(async () => {
@@ -284,9 +284,9 @@ export const ManageModal: FC<AddEditModalProps> = (props) => {
       }
       (onClose || modal.closeAll)();
     }
-  }, [activateExitButton, dummy]);
+  }, [activateExitButton, dummy, customClose, modal.closeAll, onClose, t]);
 
-  const deletePost = useCallback(async () => {
+  const deletePost = async () => {
     setLoading(true);
     if (existingData.siblings?.length) {
       const hasPublished = existingPosts.some(
@@ -385,10 +385,11 @@ export const ManageModal: FC<AddEditModalProps> = (props) => {
     mutate();
     (onClose || modal.closeAll)();
     return;
-  }, [existingData, mutate, modal, integrations, date, channelDates]);
+  };
 
-  const schedule = useCallback(
-    (type: 'draft' | 'now' | 'schedule' | 'update') => async () => {
+  // Read the editor ref only when a save action is invoked.
+  const schedule =
+    async (type: 'draft' | 'now' | 'schedule' | 'update') => {
       let republish = false;
       // the channels saved as another type, the rest are saved as `type`
       const saveAs: Record<string, 'draft' | 'schedule' | 'update'> = {};
@@ -976,22 +977,7 @@ export const ManageModal: FC<AddEditModalProps> = (props) => {
           (onClose || modal.closeAll)();
         }
       }
-    },
-    [
-      ref,
-      repeater,
-      tags,
-      date,
-      channelDates,
-      current,
-      integrations,
-      selectedIntegrations,
-      addEditSets,
-      dummy,
-      shortlinkPreferenceData,
-      stripLinks,
-    ]
-  );
+    };
 
   const scheduleLabel = dummy
     ? t('create_output', 'Create output')
@@ -1006,28 +992,28 @@ export const ManageModal: FC<AddEditModalProps> = (props) => {
         {
           label: t('save_set', 'Save Set'),
           variant: 'primary',
-          onClick: schedule('draft'),
+          onClick: () => schedule('draft'),
         },
       ]
     : [
         {
           label: scheduleLabel,
           variant: 'primary',
-          onClick: schedule('schedule'),
+          onClick: () => schedule('schedule'),
         },
         ...(!dummy
           ? [
               {
                 label: t('post_now', 'Post Now'),
                 variant: 'secondary' as const,
-                onClick: schedule('now'),
+                onClick: () => schedule('now'),
               },
             ]
           : []),
         {
           label: t('save_as_draft', 'Save as Draft'),
           variant: 'tertiary',
-          onClick: schedule('draft'),
+          onClick: () => schedule('draft'),
         },
       ];
 
@@ -1316,7 +1302,7 @@ export const ManageModal: FC<AddEditModalProps> = (props) => {
                 disabled={
                   selectedIntegrations.length === 0 || loading || locked
                 }
-                onClick={schedule('draft')}
+                onClick={() => schedule('draft')}
                 className="relative cursor-pointer disabled:cursor-not-allowed px-[20px] h-[44px] bg-btnSimple justify-center items-center flex rounded-[8px] text-[15px] font-[600]"
               >
                 {loading && (
@@ -1335,7 +1321,7 @@ export const ManageModal: FC<AddEditModalProps> = (props) => {
                 disabled={
                   selectedIntegrations.length === 0 || loading || locked
                 }
-                onClick={schedule('draft')}
+                onClick={() => schedule('draft')}
               >
                 Save Set
               </button>
@@ -1346,7 +1332,7 @@ export const ManageModal: FC<AddEditModalProps> = (props) => {
                   disabled={
                     selectedIntegrations.length === 0 || loading || locked
                   }
-                  onClick={schedule('schedule')}
+                  onClick={() => schedule('schedule')}
                   className="text-white relative min-w-[180px] btnSub disabled:cursor-not-allowed disabled:opacity-80 outline-none gap-[8px] flex justify-center items-center h-[44px] rounded-[8px] bg-[#612BD3] ps-[20px] pe-[16px]"
                 >
                   {loading && (
@@ -1384,7 +1370,7 @@ export const ManageModal: FC<AddEditModalProps> = (props) => {
 
                 {!dummy && (
                   <button
-                    onClick={schedule('now')}
+                    onClick={() => schedule('now')}
                     disabled={
                       selectedIntegrations.length === 0 || loading || locked
                     }
@@ -1626,7 +1612,7 @@ const ChannelsChecklist: FC<{
               <Check onChange={() => {}} value={ids.includes(p.id)} />
             </div>
             <div className="relative shrink-0">
-              <img
+              <SafeImage
                 className="w-[24px] h-[24px] rounded-full"
                 src={p.picture || '/no-picture.jpg'}
                 alt=""

@@ -32,7 +32,7 @@ COPY --from=build /app/apps/ ./apps/
 COPY --from=build /app/libraries/ ./libraries/
 COPY --from=build /app/node_modules/@postiz/delivery-store/ ./node_modules/@postiz/delivery-store/
 COPY source.tar.gz ./apps/frontend/public/source/postiz.tar.gz
-COPY package.json LICENSE ./
+COPY package.json LICENSE eslint.config.mjs ./
 COPY downstream/ ./downstream/
 ARG REVISION
 LABEL org.opencontainers.image.revision=$REVISION \

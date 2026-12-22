@@ -1,17 +1,12 @@
-import { dirname } from 'path';
-import { fileURLToPath } from 'url';
-import { FlatCompat } from '@eslint/eslintrc';
-
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = dirname(__filename);
-
-const compat = new FlatCompat({
-  baseDirectory: __dirname,
-});
+// Modified 2026-12-22: Next 16 already supplies flat configs (AGPL-3.0-only).
+import next from 'eslint-config-next/core-web-vitals';
+import typescript from 'eslint-config-next/typescript';
 
 const eslintConfig = [
-  ...compat.config({
-    extends: ['next/core-web-vitals', 'next/typescript'],
+  ...next,
+  ...typescript,
+  {
+    settings: { next: { rootDir: 'apps/frontend/' } },
     rules: {
       'react/no-unescaped-entities': 'off',
       '@typescript-eslint/no-explicit-any': 'off',
@@ -22,7 +17,7 @@ const eslintConfig = [
       '@typescript-eslint/prefer-as-const': 'off',
       '@typescript-eslint/no-non-null-asserted-optional-chain': 'off',
     },
-  }),
+  },
 ];
 
 export default eslintConfig;
