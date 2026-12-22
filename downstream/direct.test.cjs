@@ -1612,6 +1612,163 @@ test('Instagram checks the login product, grant, linked account, roles, current 
   );
 });
 
+for (const format of ['reel', 'story']) {
+  test(`Instagram ${format} requires the exact finished container and verified media before credit`, async () => {
+    const story = format === 'story';
+    if (!story) await claims.enroll(ig, [], []);
+    const f = await approved();
+    const { id, grant, video, save } = f;
+    const clip = story ? fs.readFileSync('/fixture/story.mp4') : bytes;
+    const media = story
+      ? { id: 'story-file', path: 'http://localhost:4200/uploads/2030/02/02/' + 'b'.repeat(32) + '.mp4' }
+      : file;
+    const content = story ? '' : 'Synthetic caption';
+    const selected = { ...ig, format };
+    enable(selected);
+    Object.assign(grant, {
+      ...selected,
+      original: story ? sha('fresh-story') : sha('original'),
+      asset: sha(clip),
+      bytes: clip.length,
+      media: media.id,
+      storageKey: media.path.split('/uploads/')[1],
+      copy: sha(content),
+      credit: '',
+      rightsUntil: grant.publishAt + 610000,
+      windowEnd: grant.publishAt + 600000,
+      settings: {
+        direct_upload: 'v1',
+        __type: 'instagram',
+        post_type: story ? 'story' : 'post',
+        made_with_ai: true,
+      },
+      ...(story ? { story: { separate: true, unused: false, companion: null } } : {}),
+    });
+    await edit(id, {
+      integrationId: ig.connection,
+      image: JSON.stringify([media]),
+      content,
+      settings: JSON.stringify(grant.settings),
+    });
+    save();
+    replace(video, clip);
+    const container = story ? '99112' : '99111';
+    const release = story ? '99212' : '99211';
+    const link = story
+      ? `https://www.instagram.com/stories/sample/${release}/`
+      : 'https://www.instagram.com/reel/Sample_1/';
+    const calls = { start: 0, transfer: 0, publish: 0, polls: 0 };
+    let mode = 'processing';
+    const provider = new InstagramProvider();
+    const factory = provider.directUpload;
+    const proof = igProof();
+    provider.directUpload = (ctx) =>
+      factory(ctx, async (url, init) => {
+        const u = new URL(url);
+        const edge = u.pathname.slice('/v27.0/'.length);
+        if (u.hostname === 'rupload.facebook.com') {
+          assert.equal(u.pathname, `/ig-api-upload/v27.0/${container}`);
+          assert.equal(init.headers.offset, '0');
+          const chunks = [];
+          for await (const chunk of init.body) chunks.push(chunk);
+          assert.deepEqual(Buffer.concat(chunks), clip);
+          calls.transfer++;
+          return Response.json({ success: true });
+        }
+        assert.equal(u.hostname, 'graph.facebook.com');
+        if (init.method === 'POST') {
+          const form = init.body;
+          assert.equal(form.has('video_url'), false);
+          if (edge === `${ig.native}/media`) {
+            calls.start++;
+            assert.equal(form.get('media_type'), story ? 'STORIES' : 'REELS');
+            assert.equal(form.get('upload_type'), 'resumable');
+            assert.equal(form.get('caption'), story ? null : content);
+            assert.equal(form.get('is_ai_generated'), 'true');
+            return Response.json({
+              id: container,
+              uri: `https://rupload.facebook.com/ig-api-upload/v27.0/${container}`,
+            });
+          }
+          assert.equal(edge, `${ig.native}/media_publish`);
+          assert.equal(form.get('creation_id'), container);
+          assert.equal(mode, 'finished');
+          calls.publish++;
+          return Response.json({ id: release });
+        }
+        if (edge === container) {
+          calls.polls++;
+          return Response.json({
+            id: container,
+            status_code: calls.publish
+              ? 'PUBLISHED'
+              : mode === 'processing'
+              ? 'IN_PROGRESS'
+              : 'FINISHED',
+          });
+        }
+        if (edge.endsWith(story ? '/stories' : '/media')) {
+          assert.equal(edge, `${ig.native}/${story ? 'stories' : 'media'}`);
+          return Response.json({ data: [{ id: mode === 'missing' ? '777' : release }] });
+        }
+        assert.equal(edge, release);
+        return Response.json({
+          id: release,
+          owner: { id: mode === 'other' ? '777' : ig.native },
+          media_type: 'VIDEO',
+          media_product_type: mode === 'feed' ? 'FEED' : story ? 'STORY' : 'REELS',
+          permalink: link,
+          is_ai_generated: true,
+          timestamp: new Date(grant.publishAt + 65000).toISOString(),
+        });
+      });
+    const { api, worker, starts } = harness(provider, proof);
+    const clock = Date.now;
+    let now = grant.publishAt;
+    try {
+      process.env.POSTIZ_DIRECT_DISPATCH = 'v1';
+      await api.changePostStatus(org, id, { status: 'schedule' });
+      assert.equal(starts.length, 1);
+      Date.now = () => now;
+      proof.quota.checkedAt = now;
+      const list = await worker.getPostsList(org.id, id);
+      const channel = list[0].integration;
+      const [pending] = await worker.postSocialPending(channel, list);
+      const check = () => worker.checkPostStatus(channel, pending.pendingData);
+      const finalize = () => worker.finalizePost(channel, pending.pendingData);
+      assert.equal((await check()).status, 'ready');
+      await finalize();
+      assert.equal((await check()).status, 'pending');
+      mode = 'finished';
+      assert.equal((await check()).status, 'pending');
+      assert.equal(calls.polls, 1);
+      assert.equal(calls.publish, 0);
+      now += 61000;
+      proof.quota.checkedAt = now;
+      assert.equal((await check()).status, 'ready');
+      await finalize();
+      assert.equal(calls.publish, 1);
+      for (mode of ['missing', 'other', 'feed']) {
+        now += 61000;
+        proof.quota.checkedAt = now;
+        assert.equal((await check()).status, 'pending');
+        assert.equal((await get(id)).releaseId, null);
+      }
+      mode = 'ok';
+      now += 61000;
+      proof.quota.checkedAt = now;
+      const result = await check();
+      assert.deepEqual(result, { status: 'completed', postId: release, releaseURL: link });
+      await worker.updatePost(id, release, link);
+      assert.equal((await get(id)).publishedAt.getTime(), grant.publishAt + 65000);
+      assert.deepEqual(calls, { start: 1, transfer: 1, publish: 1, polls: 6 });
+    } finally {
+      Date.now = clock;
+      delete process.env.POSTIZ_DIRECT_DISPATCH;
+    }
+  });
+}
+
 test('composer opts in explicitly, retains a held choice and locks saved drafts', async () => {
   const { JSDOM } = load('jsdom');
   const dom = new JSDOM('<!doctype html><html><body></body></html>');

@@ -562,6 +562,14 @@ export class DirectDelivery {
             ['starting', 'uncertain', 'held', 'cancelled'].includes(owner.phase)
           )
             hold('check the existing placement');
+          // A partial transfer needs one fresh offset read by the activity
+          // that will actually resume it. Do not consume its poll twice.
+          if (readsOnly && owner.phase === 'transferring') {
+            return {
+              status: 'ready' as const,
+              pendingData: { directDraft: id },
+            };
+          }
           const ops = await this.access.operations({
             pin,
             video,

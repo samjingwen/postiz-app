@@ -122,6 +122,27 @@ export class DirectClaims implements OnModuleDestroy {
     await this.client?.$disconnect();
   }
 
+  async permitPoll(draft: string, action: 'processing' | 'published') {
+    const now = new Date(Date.now());
+    const key = { draft, action };
+    const poll = await this.store().deliveryPoll.upsert({
+      where: { draft_action: key },
+      create: { ...key, count: 0, first: now, latest: new Date(0) },
+      update: {},
+    });
+    if (poll.count >= 5 || now.getTime() - poll.first.getTime() >= 300000)
+      return false;
+    const changed = await this.store().deliveryPoll.updateMany({
+      where: {
+        ...key,
+        count: poll.count,
+        latest: { lte: new Date(now.getTime() - 60000) },
+      },
+      data: { latest: now, count: { increment: 1 } },
+    });
+    return changed.count === 1;
+  }
+
   async cooldown({ platform, native }: Account, seconds: number) {
     const until = new Date(Date.now() + seconds * 1000);
     await this.store().deliveryAccount.updateMany({

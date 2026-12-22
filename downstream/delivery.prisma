@@ -97,3 +97,13 @@ model DeliveryLease {
 
   @@unique([platform, native])
 }
+
+model DeliveryPoll {
+  draft  String
+  action String
+  count  Int
+  first  DateTime
+  latest DateTime
+
+  @@id([draft, action])
+}
