@@ -36,6 +36,7 @@ model DeliveryAccount {
   native   String
   audited  Boolean @default(false)
   version  Int     @default(0)
+  blockedUntil DateTime?
 
   @@id([platform, native])
 }
@@ -84,4 +85,15 @@ model DeliveryEvent {
   recorded  DateTime @default(now())
 
   @@id([draft, version])
+}
+
+// Two upload slots per installation and at most one per native account.
+model DeliveryLease {
+  slot     Int    @id
+  platform String
+  native   String
+  holder   String @unique
+  expires  DateTime
+
+  @@unique([platform, native])
 }

@@ -8,6 +8,7 @@ import {
   Transport,
 } from '@postiz/delivery-store';
 import { hold } from './direct.approval';
+import { randomUUID } from 'node:crypto';
 
 export type Booking = Pick<
   DeliveryOwner,
@@ -119,6 +120,60 @@ export class DirectClaims implements OnModuleDestroy {
 
   async onModuleDestroy() {
     await this.client?.$disconnect();
+  }
+
+  async cooldown({ platform, native }: Account, seconds: number) {
+    const until = new Date(Date.now() + seconds * 1000);
+    await this.store().deliveryAccount.updateMany({
+      where: {
+        platform,
+        native,
+        OR: [{ blockedUntil: null }, { blockedUntil: { lt: until } }],
+      },
+      data: { blockedUntil: until },
+    });
+  }
+
+  async available({ platform, native }: Account) {
+    const account = await this.store().deliveryAccount.findUnique({
+      where: { platform_native: { platform, native } },
+    });
+    if (!account?.audited || account.blockedUntil?.getTime() > Date.now()) {
+      hold('account unavailable or rate limited');
+    }
+  }
+
+  async withSlot<T>(account: Account, fn: () => Promise<T>) {
+    await this.available(account);
+    const holder = randomUUID();
+    const { platform, native } = account;
+    for (let slot = 0; slot < 2; slot++) {
+      const now = new Date();
+      try {
+        await this.store().$transaction(async (tx) => {
+          await tx.deliveryLease.deleteMany({
+            where: { expires: { lte: now } },
+          });
+          await tx.deliveryLease.create({
+            data: {
+              slot,
+              platform,
+              native,
+              holder,
+              expires: new Date(now.getTime() + 120000),
+            },
+          });
+        });
+      } catch {
+        continue;
+      }
+      try {
+        return await fn();
+      } finally {
+        await this.store().deliveryLease.deleteMany({ where: { holder } });
+      }
+    }
+    hold('no available transfer slot');
   }
 
   // Commit the intent and its monotonic version before releasing the writer.

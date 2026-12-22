@@ -88,6 +88,7 @@ const { PrismaService } = load(`${lib}/database/prisma/prisma.service`);
 const { DirectDelivery } = load(`${lib}/database/prisma/posts/direct`);
 const { DirectClaims } = load(`${lib}/database/prisma/posts/direct.claims`);
 const { DirectAttempt } = load(`${lib}/database/prisma/posts/direct.attempt`);
+const { MetaTransport, uploadSession } = load(`${lib}/integrations/social/meta.direct.transport`);
 const { DirectRepository } = load(`${lib}/database/prisma/posts/direct.repository`);
 const { DirectAccess } = load(`${lib}/integrations/direct.access`);
 const { IntegrationRepository } = load(`${lib}/database/prisma/integrations/integration.repository`);
@@ -1005,6 +1006,125 @@ test('revocation after intent or a missed window cannot be retried as a fresh wr
   await assert.rejects(step(), /interrupted/);
   assert.equal((await step()).phase, 'starting');
   assert.equal(calls.start, 0);
+});
+
+test('transfer pins HTTPS origin, paths, session, size and headers with no redirects', async () => {
+  const uri = 'https://rupload.facebook.com/video-upload/v27.0/321';
+  const session = uploadSession('facebook', '321', uri);
+  for (const bad of [
+    uri.replace('https:', 'http:'),
+    uri + '?x',
+    uri + '#fragment',
+    uri + '9',
+    uri.replace('v27', 'v25'),
+    uri.replace('.com/', '.com.example.invalid/'),
+    uri.replace('facebook.com', 'facebook.com@other.invalid'),
+    uri.replace('video-upload', 'ig-api-upload'),
+    uri.replace('/321', '/../321'),
+  ]) {
+    assert.throws(() => uploadSession('facebook', '321', bad), /unexpected upload/);
+  }
+  const calls = [];
+  const transport = new MetaTransport(pin, claims, async (url, init) => {
+    assert.equal(url, uri);
+    assert.equal(init.redirect, 'error');
+    assert.equal(init.credentials, 'omit');
+    assert.ok(init.signal instanceof AbortSignal);
+    assert.equal(init.headers.Authorization, 'OAuth synthetic');
+    assert.equal(init.headers.file_size, String(bytes.length));
+    assert.equal(init.headers.offset, '73123');
+    assert.equal(init.headers['Content-Length'], String(bytes.length - 73123));
+    const chunks = [];
+    for await (const data of init.body) chunks.push(data);
+    calls.push(Buffer.concat(chunks));
+    return Response.json({ success: true });
+  });
+  const quota = { used: 1, limit: 30, checkedAt: Date.now() };
+  const send = (stream, until = Date.now() + 5000, capacity = quota) =>
+    transport.transfer('synthetic', session, bytes.length, 73123, stream, until, capacity);
+  async function* data(end) {
+    for (let n = 73123; n < end; n += 65536) yield bytes.subarray(n, Math.min(end, n + 65536));
+  }
+  await send(data(bytes.length));
+  assert.deepEqual(calls, [bytes.subarray(73123)]);
+  await assert.rejects(send(data(bytes.length - 1)), /incomplete transfer/);
+  await assert.rejects(send(data(bytes.length), Date.now() - 1), /window closed/);
+  for (const cap of [{ used: 30 }, { used: -1 }, { limit: 0 }, { checkedAt: Date.now() - 61000 }]) {
+    await assert.rejects(send(data(bytes.length), Date.now() + 5000, { ...quota, ...cap }), /capacity/);
+  }
+  assert.equal(calls.length, 1);
+  await assert.rejects(
+    transport.write('synthetic', 'video_reels', { file_url: uri }, Date.now() + 5000, quota),
+    /invalid Graph/
+  );
+});
+
+test('redirects, malformed replies, overlong responses, timeouts and rate limits hold with one request', async () => {
+  const target = { ...pin, native: '99991' };
+  await claims.enroll(target, [], []);
+  for (const response of [
+    () => new Response('', { status: 302, headers: { Location: 'https://example.invalid' } }),
+    () => new Response('{'),
+    () => Response.json(['invalid']),
+    () => Response.json({ message: 'x'.repeat(262145) }),
+    () => {
+      throw new Error('private response');
+    },
+    async (_, init) => {
+      const timer = setTimeout(() => {}, 500);
+      try {
+        await require('node:events').once(init.signal, 'abort');
+      } finally {
+        clearTimeout(timer);
+      }
+      throw new Error('timeout');
+    },
+    () => new Response('', { status: 429, headers: { 'Retry-After': '120' } }),
+  ]) {
+    let count = 0;
+    const transport = new MetaTransport(target, claims, (...args) => {
+      count++;
+      return response(...args);
+    });
+    await assert.rejects(
+      transport.write(
+        'synthetic',
+        'video_reels',
+        { upload_phase: 'start' },
+        Date.now() + (response.length ? 300 : 5000),
+        { used: 0, limit: 1, checkedAt: Date.now() }
+      ),
+      (error) =>
+        error.message.startsWith('Direct upload held') && !error.message.includes('private response')
+    );
+    assert.equal(count, 1);
+  }
+  const other = new DirectClaims();
+  try {
+    await assert.rejects(other.available(target), /rate limited/);
+  } finally {
+    await other.onModuleDestroy();
+  }
+});
+
+test('concurrent transfer slots are shared by native account across connections and by host', async () => {
+  const a = { ...pin, native: '99992' },
+    b = { ...pin, native: '99993' };
+  await claims.enroll(a, [], []);
+  await claims.enroll(b, [], []);
+  await claims.withSlot(pin, async () => {
+    await assert.rejects(
+      claims.withSlot({ ...pin, connection: 'alias' }, async () => assert.fail()),
+      /slot/
+    );
+    await claims.withSlot(a, async () => {
+      await assert.rejects(
+        claims.withSlot(b, async () => assert.fail()),
+        /slot/
+      );
+    });
+  });
+  assert.equal(await claims.withSlot(b, async () => 42), 42);
 });
 
 test('composer opts in explicitly, retains a held choice and locks saved drafts', async () => {
