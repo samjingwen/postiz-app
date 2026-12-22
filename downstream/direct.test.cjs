@@ -87,6 +87,7 @@ const lib = '@gitroom/nestjs-libraries';
 const { PrismaService } = load(`${lib}/database/prisma/prisma.service`);
 const { DirectDelivery } = load(`${lib}/database/prisma/posts/direct`);
 const { DirectClaims } = load(`${lib}/database/prisma/posts/direct.claims`);
+const { DirectAttempt } = load(`${lib}/database/prisma/posts/direct.attempt`);
 const { DirectRepository } = load(`${lib}/database/prisma/posts/direct.repository`);
 const { DirectAccess } = load(`${lib}/integrations/direct.access`);
 const { IntegrationRepository } = load(`${lib}/database/prisma/integrations/integration.repository`);
@@ -826,6 +827,184 @@ test('the API gates both transports and the worker checks the exact reserved rev
   } finally {
     Date.now = clock;
   }
+});
+
+async function attempt(name) {
+  const booking = {
+    ...syntheticBooking,
+    transport: 'direct',
+    draft: 'job-' + name,
+    asset: sha('asset-' + name),
+    revision: sha('revision-' + name),
+    original: sha('original-' + name),
+    native: '99990',
+  };
+  assert.equal((await claims.claim(booking)).created, true);
+  const limits = {
+    from: Date.now() - 1000,
+    until: Date.now() + 600000,
+    bytes: bytes.length,
+    disclosure: true,
+  };
+  const calls = { start: 0, transfers: [], finish: 0, reads: 0 };
+  const session = '40001';
+  const release = String(50000 + name.charCodeAt(0));
+  const proof = {
+    session,
+    release,
+    native: booking.native,
+    format: booking.format,
+    public: true,
+    publishedAt: new Date(),
+    disclosure: true,
+    permalink: `https://example.invalid/reel/${release}`,
+  };
+  const provider = {
+    authorize: async () => {},
+    start: async () => {
+      calls.start++;
+      return { id: session, versioned: true };
+    },
+    transfer: async (_, offset) => {
+      calls.transfers.push(offset);
+    },
+    status: async () => ({ status: 'ready', session }),
+    publish: async () => {
+      calls.finish++;
+      return release;
+    },
+    readback: async () => {
+      calls.reads++;
+      return proof;
+    },
+    validPermalink: (p) => p.permalink === `https://example.invalid/reel/${p.release}`,
+  };
+  const step = (readOnly = false) => new DirectAttempt(claims).step(booking, limits, provider, readOnly);
+  return { booking, limits, calls, provider, step, proof, session };
+}
+
+test('before first heartbeat, duplicate activities cannot create another upload session', async () => {
+  await claims.enroll({ platform: 'facebook', native: '99990' }, [], []);
+  const { booking, calls, provider, step } = await attempt('a-start');
+  provider.start = async () => {
+    calls.start++;
+    throw new Error('lost start response');
+  };
+  await Promise.allSettled([step(), step(), step()]);
+  assert.equal((await step()).phase, 'starting');
+  assert.equal((await step(true)).phase, 'starting');
+  assert.equal(calls.start, 1);
+  assert.equal((await claims.history(booking)).length, 1);
+  await assert.rejects(
+    claims.advance(await claims.owner(booking), 'reserved'),
+    /invalid delivery transition/
+  );
+});
+
+test('lost transfer response reconciles without sending the full file again', async () => {
+  const { calls, provider, step } = await attempt('b-complete');
+  await step();
+  provider.transfer = async (_, offset) => {
+    calls.transfers.push(offset);
+    throw new Error('closed');
+  };
+  await assert.rejects(step(), /interrupted/);
+  assert.equal((await step()).phase, 'ready');
+  assert.deepEqual(calls.transfers, [0]);
+});
+
+test('only an advanced provider offset can resume after the first transfer deadline', async () => {
+  const { calls, provider, step, session } = await attempt('c-partial');
+  await step();
+  const send = provider.transfer;
+  provider.transfer = async (...args) => {
+    await send(...args);
+    throw new Error('closed');
+  };
+  await assert.rejects(step(), /interrupted/);
+  provider.transfer = send;
+  provider.status = async () => ({ status: 'missing', session, offset: 73123 });
+  assert.equal((await step()).phase, 'transferring');
+  const clock = Date.now;
+  try {
+    Date.now = () => clock() + 121000;
+    const valid = provider.status;
+    for (const offset of [0, -1, undefined, bytes.length, 22.3, '1']) {
+      provider.status = async () => ({ status: 'missing', session, offset });
+      assert.equal((await step()).phase, 'transferring');
+    }
+    provider.status = valid;
+    assert.equal((await step(true)).phase, 'transferring');
+    await Promise.allSettled([step(), step()]);
+    assert.deepEqual(calls.transfers, [0, 73123]);
+  } finally {
+    Date.now = clock;
+  }
+});
+
+test('lost publication response, overdue recovery and a failed receipt commit never repeat publication', async () => {
+  const { booking, calls, provider, step, limits, proof } = await attempt('d-publish');
+  for (const phase of ['started', 'processing', 'ready']) assert.equal((await step()).phase, phase);
+  provider.publish = async () => {
+    calls.finish++;
+    throw new Error('simulated private error');
+  };
+  await assert.rejects(step(), /interrupted/);
+  const read = provider.readback;
+  for (const bad of [
+    null,
+    { ...proof, public: false },
+    { ...proof, native: '99999' },
+    { ...proof, disclosure: false },
+    { ...proof, format: 'feed' },
+    { ...proof, session: '90000' },
+    { ...proof, permalink: '' },
+  ]) {
+    provider.readback = async () => bad;
+    assert.equal((await step(true)).phase, 'publishing');
+  }
+  provider.readback = read;
+  const failedStore = Object.create(claims);
+  failedStore.advance = async () => {
+    throw new Error('receipt commit interrupted');
+  };
+  await assert.rejects(new DirectAttempt(failedStore).step(booking, limits, provider));
+  const clock = Date.now;
+  try {
+    Date.now = () => limits.until + 5000;
+    const fresh = new DirectClaims();
+    try {
+      const result = await new DirectAttempt(fresh).step(booking, limits, provider, true);
+      assert.equal(result.phase, 'confirmed');
+      assert.equal(result.release, proof.release);
+      assert.equal(result.publishedAt.getTime(), proof.publishedAt.getTime());
+      assert.equal((await step()).phase, 'confirmed');
+    } finally {
+      await fresh.onModuleDestroy();
+    }
+  } finally {
+    Date.now = clock;
+  }
+  assert.equal(calls.finish, 1);
+  assert.equal(calls.start, 1);
+  assert.deepEqual(
+    (await claims.history(booking)).map((x) => x.phase),
+    ['starting', 'started', 'transferring', 'processing', 'ready', 'publishing', 'confirmed']
+  );
+});
+
+test('revocation after intent or a missed window cannot be retried as a fresh write', async () => {
+  const { calls, provider, step, limits } = await attempt('e-revoked');
+  limits.until = Date.now() - 1;
+  await assert.rejects(step(), /interrupted/);
+  limits.until = Date.now() + 60000;
+  let checks = 0;
+  provider.authorize = async () => {
+    if (++checks > 1) throw new Error('revoked');
+  };
+  await assert.rejects(step(), /interrupted/);
+  assert.equal((await step()).phase, 'starting');
+  assert.equal(calls.start, 0);
 });
 
 test('composer opts in explicitly, retains a held choice and locks saved drafts', async () => {

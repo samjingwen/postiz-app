@@ -4,6 +4,7 @@ import {
   Prisma,
   PrismaClient,
   DeliveryOwner,
+  Phase,
   Transport,
 } from '@postiz/delivery-store';
 import { hold } from './direct.approval';
@@ -25,6 +26,16 @@ type Account = Pick<Booking, 'platform' | 'native'>;
 type Legacy = Booking & { uncertain: boolean };
 const digest = /^[0-9a-f]{64}$/;
 const identifier = /^[a-zA-Z0-9_-]{1,128}$/;
+const next: Partial<Record<Phase, Phase[]>> = {
+  reserved: ['starting', 'cancelled'],
+  starting: ['started', 'uncertain'],
+  started: ['transferring', 'cancelled'],
+  transferring: ['transferring', 'processing', 'ready', 'held'],
+  processing: ['ready', 'held', 'cancelled'],
+  ready: ['publishing', 'cancelled'],
+  publishing: ['confirming', 'confirmed'],
+  confirming: ['confirmed'],
+};
 
 function validate(b: Booking) {
   if (
@@ -108,6 +119,63 @@ export class DirectClaims implements OnModuleDestroy {
 
   async onModuleDestroy() {
     await this.client?.$disconnect();
+  }
+
+  // Commit the intent and its monotonic version before releasing the writer.
+  // A stale activity cannot act on an earlier read of the row.
+  async advance(
+    row: DeliveryOwner,
+    phase: Phase,
+    patch: Partial<
+      Pick<
+        DeliveryOwner,
+        | 'session'
+        | 'versioned'
+        | 'candidate'
+        | 'offset'
+        | 'release'
+        | 'permalink'
+        | 'publishedAt'
+      >
+    > = {}
+  ) {
+    if (
+      !next[row.phase]?.includes(phase) ||
+      (row.phase === 'transferring' &&
+        phase === 'transferring' &&
+        (!Number.isSafeInteger(patch.offset) || patch.offset <= row.offset))
+    ) {
+      hold('invalid delivery transition');
+    }
+    try {
+      return await this.store().$transaction(async (tx) => {
+        const updated = await tx.deliveryOwner.update({
+          where: {
+            draft: row.draft,
+            transport: 'direct',
+            revision: row.revision,
+            version: row.version,
+            phase: row.phase,
+          },
+          data: { ...patch, phase, version: { increment: 1 } },
+        });
+        const { draft, version, session, candidate, offset } = updated;
+        await tx.deliveryEvent.create({
+          data: { draft, version, phase, session, candidate, offset },
+        });
+        return updated;
+      });
+    } catch {
+      hold('delivery changed or could not be recorded; reconcile');
+    }
+  }
+
+  async history(booking: Booking) {
+    const { draft } = await this.owner(booking);
+    return this.store().deliveryEvent.findMany({
+      where: { draft },
+      orderBy: { version: 'asc' },
+    });
   }
 
   // Existing hosted jobs keep their transport. New unclassified media on

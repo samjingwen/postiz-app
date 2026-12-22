@@ -55,8 +55,11 @@ model DeliveryOwner {
   phase       Phase     @default(reserved)
   version     Int       @default(0)
   session     String?
+  versioned   Boolean   @default(false)
+  candidate   String?
   offset      Int       @default(0)
   release     String?
+  permalink   String?
   publishedAt DateTime?
   updatedAt   DateTime  @updatedAt
 
@@ -68,4 +71,17 @@ model DeliveryOwner {
 model DeliveryAsset {
   asset    String @id
   original String
+}
+
+// No tokens, request bodies, upload URLs, captions or file paths.
+model DeliveryEvent {
+  draft     String
+  version   Int
+  phase     Phase
+  session   String?
+  candidate String?
+  offset    Int
+  recorded  DateTime @default(now())
+
+  @@id([draft, version])
 }
