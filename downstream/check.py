@@ -185,7 +185,14 @@ def main():
         if "," in str(fixture):
             raise ValueError("Invalid temporary mount directory")
         prepare(args.tree, fixture)
-        if not args.types:
+        for filename, pattern in (
+            []
+            if args.types
+            else [
+                ("synthetic.mp4", "testsrc2=size=540x960:rate=30:duration=4"),
+                ("story.mp4", "smptebars=size=540x960:rate=30:duration=4"),
+            ]
+        ):
             subprocess.run(
                 [
                     "ffmpeg",
@@ -195,7 +202,7 @@ def main():
                     "-f",
                     "lavfi",
                     "-i",
-                    "testsrc2=size=540x960:rate=30:duration=4",
+                    pattern,
                     "-f",
                     "lavfi",
                     "-i",
@@ -212,13 +219,13 @@ def main():
                     "aac",
                     "-movflags",
                     "+faststart",
-                    str(fixture / "synthetic.mp4"),
+                    str(fixture / filename),
                 ],
                 stdin=subprocess.DEVNULL,
                 timeout=30,
                 check=True,
             )
-            (fixture / "synthetic.mp4").chmod(0o444)
+            (fixture / filename).chmod(0o444)
         bind = f"type=bind,src={fixture},dst=/fixture,readonly"
         test = [
             "--user=65534:65534",

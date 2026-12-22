@@ -42,6 +42,21 @@ const grant = z
     producer: id,
     approvedBy: id,
     approved: z.literal(true),
+    story: z
+      .object({
+        separate: z.literal(true),
+        unused: z.boolean(),
+        companion: z
+          .object({
+            draft: z.string().regex(draftId),
+            release: z.string().regex(/^[1-9][0-9]{1,40}$/),
+            scheduled: timestamp,
+          })
+          .strict()
+          .nullable(),
+      })
+      .strict()
+      .optional(),
     review: digest,
     decision: digest,
   })
@@ -111,7 +126,24 @@ export function approval(
     (gate.phase === 'schedule' ? now >= g.publishAt : now < g.publishAt)
   )
     hold('outside the approved time window');
-  if (g.format === 'story' && g.durationMs > 60_000)
-    hold('story exceeds 60 seconds');
+  if (g.format === 'story') {
+    if (
+      !g.story?.separate ||
+      target.content ||
+      g.durationMs < 3000 ||
+      g.durationMs > 60_000 ||
+      (g.platform === 'facebook' && !g.story.unused)
+    )
+      hold('separate Story approval and eligible footage required');
+    const reel = g.story.companion;
+    if (
+      reel &&
+      (reel.draft === g.draft ||
+        g.publishAt < reel.scheduled ||
+        g.windowEnd > reel.scheduled + 900000)
+    ) {
+      hold('outside companion Reel interval');
+    }
+  } else if (g.story) hold('unexpected Story approval');
   return { grant: g, revision };
 }

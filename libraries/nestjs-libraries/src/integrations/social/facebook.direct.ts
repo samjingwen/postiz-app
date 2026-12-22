@@ -13,7 +13,7 @@ export function pageVideo(
   if (
     pin.platform !== 'facebook' ||
     pin.account !== 'page' ||
-    pin.format !== 'reel' ||
+    !['reel', 'story'].includes(pin.format) ||
     proof.native !== pin.native ||
     proof.account !== 'page' ||
     proof.grantType !== 'page' ||
@@ -26,10 +26,19 @@ export function pageVideo(
     typeof grant.settings.made_with_ai !== 'boolean'
   )
     hold('native disclosure unavailable');
-  if (grant.durationMs < 3000 || grant.durationMs > 90000)
-    hold('unsupported Page Reel duration');
+  const story = pin.format === 'story';
+  if (grant.durationMs < 3000 || grant.durationMs > (story ? 60000 : 90000))
+    hold('unsupported Page video duration');
+  if (
+    story &&
+    (!grant.story?.separate ||
+      !grant.story.unused ||
+      proof.unusedFootage !== true ||
+      (proof.businessManaged && !proof.scopes.includes('business_management')))
+  )
+    hold('Page Story footage or access unverified');
   const http = new MetaTransport(pin, context.claims, wire);
-  const edge = 'video_reels';
+  const edge = story ? 'video_stories' : 'video_reels';
   const capacity = proof.quota;
   if (!capacity || capacity.used >= Math.min(30, capacity.limit))
     hold('Page quota unavailable');
@@ -96,17 +105,25 @@ export function pageVideo(
         {
           upload_phase: 'finish',
           video_id: session.id,
-          video_state: 'PUBLISHED',
-          description: content,
+          ...(!story ? { video_state: 'PUBLISHED', description: content } : {}),
           is_ai_generated: String(grant.settings.made_with_ai),
         },
         grant.windowEnd,
         capacity
       );
+      if (story) {
+        if (
+          typeof result.post_id !== 'string' ||
+          !/^\d+$/.test(result.post_id) ||
+          result.success === false
+        )
+          hold('Page Story publication unconfirmed');
+        return result.post_id;
+      }
       if (result.success !== true) hold('Page publication unconfirmed');
       return null;
     },
-    async readback(session) {
+    async readback(session, candidate) {
       const video = await http.read(
         token,
         session.id,
@@ -125,10 +142,41 @@ export function pageVideo(
         phase.error ||
         phase.errors?.length ||
         !Number.isSafeInteger(phase.publish_time) ||
-        typeof video.is_ai_generated !== 'boolean' ||
-        typeof video.permalink_url !== 'string'
+        typeof video.is_ai_generated !== 'boolean'
       )
         return null;
+      if (story) {
+        const stories = await http.read(
+          token,
+          pin.native,
+          'stories',
+          'post_id,media_id,status,url'
+        );
+        if (!Array.isArray(stories.data)) return null;
+        const matches = stories.data.filter(
+          (item) => item?.media_id === session.id
+        );
+        const [match] = matches;
+        if (
+          matches.length !== 1 ||
+          match.status !== 'PUBLISHED' ||
+          typeof match.post_id !== 'string' ||
+          (candidate && match.post_id !== candidate) ||
+          typeof match.url !== 'string'
+        )
+          return null;
+        return {
+          session: session.id,
+          release: match.post_id,
+          native: creator.id,
+          format: 'story',
+          public: true,
+          disclosure: video.is_ai_generated,
+          publishedAt: new Date(phase.publish_time * 1000),
+          permalink: match.url,
+        };
+      }
+      if (typeof video.permalink_url !== 'string') return null;
       // The publishing guide and edge reference disagree on Page Reel listing
       // support. No membership evidence means no credit, including on replay.
       const list = await http.read(token, pin.native, edge, 'id');
@@ -149,6 +197,12 @@ export function pageVideo(
       };
     },
     validPermalink(receipt) {
+      if (story)
+        return (
+          /^https:\/\/www\.facebook\.com\/stories\/([0-9]+)\/?$/.exec(
+            receipt.permalink
+          )?.[1] === receipt.release
+        );
       return (
         /^https:\/\/www\.facebook\.com\/reel\/([0-9]+)\/?$/.exec(
           receipt.permalink

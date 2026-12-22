@@ -112,6 +112,28 @@ export class DirectRepository {
     });
   }
 
+  companion(
+    organizationId: string,
+    integrationId: string,
+    reel: { draft: string; release: string; scheduled: number }
+  ) {
+    return this.db.post.findFirst({
+      where: {
+        id: reel.draft,
+        organizationId,
+        integrationId,
+        state: 'PUBLISHED',
+        deletedAt: null,
+        releaseId: reel.release,
+        publishDate: new Date(reel.scheduled),
+        publishedAt: { lte: new Date(Date.now()) },
+        releaseURL: { not: null },
+        parentPostId: null,
+      },
+      select: { settings: true },
+    });
+  }
+
   cancel(organizationId: string, id: string) {
     return this.db.post.updateMany({
       where: { id, organizationId, state: 'QUEUE', deletedAt: null },

@@ -1404,6 +1404,160 @@ test('Page Reel from schedule through pending activities, lost finish and verifi
   }
 });
 
+test('Page Stories use fresh footage, separate approval, a verified companion and matching Story IDs', async () => {
+  const clip = fs.readFileSync('/fixture/story.mp4');
+  assert.notEqual(sha(clip), sha(bytes));
+  const page = { ...pin, format: 'story' };
+  const reel = await db.post.findFirst({ where: { releaseId: '87001', state: 'PUBLISHED' } });
+  assert.ok(reel);
+  const companion = { draft: reel.id, release: reel.releaseId, scheduled: reel.publishDate.getTime() };
+  const start = companion.scheduled + 60000;
+  const f = await approved();
+  const { id, grant, save, video } = f;
+  const story = { separate: true, unused: true, companion };
+  const key = '2030/02/02/' + 'b'.repeat(32) + '.mp4';
+  const media = { id: 'story-file', path: 'http://localhost:4200/uploads/' + key };
+  await db.media.create({
+    data: {
+      ...media,
+      name: key.split('/').pop(),
+      organizationId: org.id,
+      type: 'video',
+      fileSize: clip.length,
+    },
+  });
+  Object.assign(grant, {
+    ...page,
+    original: sha('fresh-story'),
+    asset: sha(clip),
+    bytes: clip.length,
+    storageKey: key,
+    media: media.id,
+    copy: sha(''),
+    credit: '',
+    publishAt: start,
+    windowEnd: start + 60000,
+    rightsUntil: start + 300000,
+    story,
+    settings: { ...grant.settings, post_type: 'story' },
+  });
+  await edit(id, {
+    publishDate: new Date(start),
+    content: '',
+    image: JSON.stringify([media]),
+    settings: JSON.stringify(grant.settings),
+  });
+  replace(video, clip);
+  enable(page);
+  const proof = {
+    native: pin.native,
+    account: 'page',
+    tasks: ['CREATE_CONTENT'],
+    login: 'facebook',
+    grantType: 'page',
+    disclosureSupported: true,
+    unusedFootage: true,
+    quota: { checkedAt: Date.now(), used: 3, limit: 30 },
+  };
+  const provider = new FacebookProvider();
+  const factory = provider.directUpload;
+  let mode = 'wrong-id',
+    finishes = 0;
+  const url = 'https://www.facebook.com/stories/88002';
+  provider.directUpload = (ctx) =>
+    factory(ctx, async (location, init) => {
+      const u = new URL(location);
+      if (u.hostname === 'rupload.facebook.com') {
+        assert.equal(u.pathname, '/video-upload/88001');
+        const sent = [];
+        for await (const chunk of init.body) sent.push(chunk);
+        assert.deepEqual(Buffer.concat(sent), clip);
+        return Response.json({ success: true });
+      }
+      if (init.method === 'POST') {
+        assert.equal(u.pathname, '/v27.0/90001/video_stories');
+        if (init.body.get('upload_phase') === 'start')
+          return Response.json({
+            video_id: '88001',
+            upload_url: 'https://rupload.facebook.com/video-upload/88001',
+          });
+        assert.equal(init.body.has('video_state'), false);
+        assert.equal(init.body.has('description'), false);
+        assert.equal(init.body.get('is_ai_generated'), 'true');
+        finishes++;
+        return Response.json({ post_id: '88002', success: true });
+      }
+      if (u.pathname.endsWith('/stories'))
+        return Response.json({
+          data: [
+            {
+              media_id: mode === 'wrong-id' ? '777' : '88001',
+              post_id: mode === 'wrong-post' ? '123' : '88002',
+              status: 'PUBLISHED',
+              url,
+            },
+          ],
+        });
+      return Response.json({
+        id: '88001',
+        from: { id: pin.native },
+        is_ai_generated: true,
+        status: {
+          video_status: 'ready',
+          uploading_phase: { status: 'complete' },
+          processing_phase: { status: 'complete' },
+          publishing_phase: finishes
+            ? { status: 'complete', publish_status: 'published', publish_time: start / 1000 }
+            : { status: 'not_started' },
+        },
+      });
+    });
+  const { api, worker, starts } = harness(provider, proof);
+  const schedule = () => api.changePostStatus(org, id, { status: 'schedule' });
+  const clock = Date.now;
+  try {
+    Date.now = () => start - 30000;
+    proof.quota.checkedAt = Date.now();
+    process.env.POSTIZ_DIRECT_DISPATCH = 'v1';
+    for (const invalid of [
+      { durationMs: 60001 },
+      { story: undefined },
+      { story: { ...story, separate: false } },
+      { story: { ...story, unused: false } },
+      { asset: sha(bytes) },
+      { windowEnd: start + 900001, rightsUntil: start + 950000 },
+      { story: { ...story, companion: { ...companion, release: '1234' } } },
+    ]) {
+      save(invalid);
+      await assert.rejects(schedule(), /held/);
+    }
+    save();
+    await assert.rejects(claims.checkStory(page, id, sha(bytes)), /previously booked/);
+    proof.unusedFootage = false;
+    await assert.rejects(schedule(), /footage/);
+    proof.unusedFootage = true;
+    assert.equal(starts.length, 0);
+    await schedule();
+    Date.now = () => start + 500;
+    const list = await worker.getPostsList(org.id, id);
+    const channel = list[0].integration;
+    const [pending] = await worker.postSocialPending(channel, list);
+    const check = () => worker.checkPostStatus(channel, pending.pendingData);
+    for (let n = 0; n < 2; n++) {
+      assert.equal((await check()).status, 'ready');
+      await worker.finalizePost(channel, pending.pendingData);
+    }
+    for (mode of ['wrong-id', 'wrong-post']) assert.equal((await check()).status, 'pending');
+    mode = 'ok';
+    assert.equal((await check()).postId, '88002');
+    assert.equal((await get(id)).releaseURL, url);
+    assert.equal(finishes, 1);
+  } finally {
+    Date.now = clock;
+    delete process.env.POSTIZ_DIRECT_DISPATCH;
+  }
+});
+
 test('composer opts in explicitly, retains a held choice and locks saved drafts', async () => {
   const { JSDOM } = load('jsdom');
   const dom = new JSDOM('<!doctype html><html><body></body></html>');

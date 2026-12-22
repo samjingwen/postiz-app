@@ -407,6 +407,33 @@ export class DirectDelivery {
       stored,
       media.path,
       async (verified) => {
+        if (verified.grant.story) {
+          const companion = verified.grant.story.companion;
+          const reel = companion && {
+            draft: companion.draft,
+            release: companion.release,
+            scheduled: companion.scheduled,
+          };
+          await this.claims.checkStory(
+            destination,
+            id,
+            verified.grant.asset,
+            reel
+          );
+          if (reel) {
+            const companion = await this.repository.companion(
+              org,
+              draft.integrationId,
+              reel
+            );
+            if (
+              !companion ||
+              JSON.parse(companion.settings || '{}').post_type !== 'post'
+            ) {
+              hold('missing companion Reel on this account');
+            }
+          }
+        }
         await this.access.verify(destination);
         // Hashing may take time. Re-read eligibility before allowing a transition.
         const current = await this.repository.current(org, id);

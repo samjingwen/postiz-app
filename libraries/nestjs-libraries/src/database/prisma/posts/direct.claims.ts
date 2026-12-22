@@ -143,6 +143,38 @@ export class DirectClaims implements OnModuleDestroy {
     }
   }
 
+  async checkStory(
+    account: Account,
+    draft: string,
+    asset: string,
+    reel?: { draft: string; release: string }
+  ) {
+    const { platform, native } = account;
+    if (
+      platform === 'facebook' &&
+      (await this.store().deliveryOwner.findFirst({
+        where: { platform, asset, draft: { not: draft } },
+        select: { draft: true },
+      }))
+    )
+      hold('previously booked footage cannot be used for a Page Story');
+    if (
+      reel &&
+      !(await this.store().deliveryOwner.findFirst({
+        where: {
+          platform,
+          native,
+          draft: reel.draft,
+          format: 'reel',
+          phase: 'confirmed',
+          release: reel.release,
+        },
+        select: { draft: true },
+      }))
+    )
+      hold('verified companion Reel required');
+  }
+
   async withSlot<T>(account: Account, fn: () => Promise<T>) {
     await this.available(account);
     const holder = randomUUID();
