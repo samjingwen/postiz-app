@@ -36,6 +36,23 @@ The worker checks the owner, media key, MP4 header, length, SHA-256, approval an
 Removing the mounted grant blocks later authorizations.
 The worker does not accept grants, media paths or override credentials from a client.
 
+## Ownership and upgrades
+
+The [delivery schema](delivery.prisma) has a separate Prisma client.
+The application derives its `postiz_delivery` schema from the existing PostgreSQL connection.
+Keep `POSTIZ_DIRECT_LEDGER` disabled until an operator has rehearsed a migration, inventoried existing jobs and frozen submissions for enrollment.
+The test runner initializes both schemas in a fresh database and repeats stock schema synchronization after the ownership tests.
+It verifies that the original posts and an uncertain booking are still present.
+Never synchronize the delivery schema against the public schema.
+
+Enrollment requires the complete independently reconciled set of previous bookings for each native account, including uncertain and hosted placements.
+The current rehearsal provides this inventory explicitly using synthetic data.
+An incomplete mapping must hold enrollment.
+Once enrolled, new unclassified hosted videos for that account are held.
+Existing hosted drafts retain their transport, and the database reserves the original, platform, native account and format across edits and reconnects.
+Keep the ledger available during a provider pause.
+Disable new direct enrollments separately and quarantine outstanding attempts before reverting to a stock worker.
+
 ## Updating the fork
 
 `origin` is the fork.
@@ -82,7 +99,7 @@ Deployment is a separate operation.
 The test runner requires Python 3.12, Git, Docker, FFmpeg with libx264 and AAC, and the two locally cached ARM64 image digests in [check.py](check.py).
 It uses the official image for dependencies and a disposable PostgreSQL database isolated on loopback.
 The runner archives the selected Git tree, so working directory edits and local environment files are excluded.
-It refuses a changed package manifest, lockfile or base TypeScript configuration until the pins are reviewed.
+It refuses changes to the dependency manifest beyond the reviewed Prisma generation step, or a changed lockfile or base TypeScript configuration, until the pins are reviewed.
 
 ```sh
 python3 -IB downstream/check.py

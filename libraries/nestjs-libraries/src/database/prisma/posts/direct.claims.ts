@@ -1,0 +1,260 @@
+// AGPL-3.0-only. Local Postiz change, 2026-12-22.
+import { Injectable, OnModuleDestroy } from '@nestjs/common';
+import {
+  Prisma,
+  PrismaClient,
+  DeliveryOwner,
+  Transport,
+} from '@postiz/delivery-store';
+import { hold } from './direct.approval';
+
+export type Booking = Pick<
+  DeliveryOwner,
+  | 'draft'
+  | 'original'
+  | 'asset'
+  | 'revision'
+  | 'workspace'
+  | 'connection'
+  | 'platform'
+  | 'native'
+  | 'format'
+  | 'transport'
+>;
+type Account = Pick<Booking, 'platform' | 'native'>;
+type Legacy = Booking & { uncertain: boolean };
+const digest = /^[0-9a-f]{64}$/;
+const identifier = /^[a-zA-Z0-9_-]{1,128}$/;
+
+function validate(b: Booking) {
+  if (
+    ![b.original, b.asset, b.revision].every(
+      (v) => typeof v === 'string' && digest.test(v)
+    ) ||
+    ![b.draft, b.workspace, b.connection, b.platform, b.native, b.format].every(
+      (v) => typeof v === 'string' && identifier.test(v)
+    ) ||
+    !Object.values(Transport).includes(b.transport)
+  )
+    hold('incomplete booking');
+}
+
+// Serialize admission for every connection to the same native destination.
+// The database also enforces both unique keys, including across processes.
+async function insert(
+  tx: Prisma.TransactionClient,
+  booking: Booking,
+  uncertain = false
+) {
+  validate(booking);
+  const {
+    draft,
+    original,
+    asset,
+    revision,
+    workspace,
+    connection,
+    platform,
+    native,
+    format,
+    transport,
+  } = booking;
+  const mapped = await tx.deliveryAsset.upsert({
+    where: { asset },
+    create: { asset, original },
+    update: {},
+  });
+  if (mapped.original !== original) hold('conflicting original for this cut');
+  return tx.deliveryOwner.create({
+    data: {
+      draft,
+      original,
+      asset,
+      revision,
+      workspace,
+      connection,
+      platform,
+      native,
+      format,
+      transport,
+      phase: uncertain ? 'uncertain' : 'reserved',
+    },
+  });
+}
+
+@Injectable()
+export class DirectClaims implements OnModuleDestroy {
+  private client?: PrismaClient;
+
+  private store() {
+    if (process.env.POSTIZ_DIRECT_LEDGER !== 'v1')
+      hold('ownership checks disabled');
+    if (!this.client) {
+      const url = new URL(process.env.DATABASE_URL);
+      if (
+        !['postgres:', 'postgresql:'].includes(url.protocol) ||
+        url.searchParams.get('schema') === 'postiz_delivery'
+      )
+        hold('invalid storage configuration');
+      url.searchParams.set('schema', 'postiz_delivery');
+      url.searchParams.set('connection_limit', '2');
+      this.client = new PrismaClient({
+        datasourceUrl: url.toString(),
+        log: [],
+      });
+    }
+    return this.client;
+  }
+
+  async onModuleDestroy() {
+    await this.client?.$disconnect();
+  }
+
+  // Existing hosted jobs keep their transport. New unclassified media on
+  // an enrolled destination must first have a reviewed ownership mapping.
+  async hosted(
+    account: Account,
+    workspace: string,
+    connection: string,
+    draft?: string
+  ) {
+    if (process.env.POSTIZ_DIRECT_LEDGER !== 'v1') return;
+    const { platform, native } = account;
+    try {
+      const enrolled = await this.store().deliveryAccount.findUnique({
+        where: { platform_native: { platform, native } },
+      });
+      if (!enrolled) return;
+      if (enrolled.audited && draft) {
+        const historic = await this.store().deliveryOwner.findFirst({
+          where: {
+            draft,
+            platform,
+            native,
+            workspace,
+            connection,
+            transport: 'hosted',
+            phase: 'reserved',
+          },
+          select: { format: true },
+        });
+        if (historic) return historic;
+      }
+    } catch {
+      hold('cannot verify delivery history');
+    }
+    hold('reconcile the hosted booking for this account');
+  }
+
+  // Bootstrap only while submissions are frozen. The caller must supply a
+  // complete, independently reconciled list including archived hosted jobs.
+  async enroll(account: Account, expectedDrafts: string[], history: Legacy[]) {
+    const expected = new Set(expectedDrafts);
+    if (
+      expected.size !== expectedDrafts.length ||
+      history.length !== expected.size ||
+      history.some(
+        (row) =>
+          !expected.delete(row.draft) ||
+          row.platform !== account.platform ||
+          row.native !== account.native ||
+          row.transport !== 'hosted' ||
+          typeof row.uncertain !== 'boolean'
+      )
+    )
+      hold('unreconciled hosted bookings');
+    try {
+      await this.store().$transaction(async (tx) => {
+        await tx.deliveryAccount.create({
+          data: { platform: account.platform, native: account.native },
+        });
+        for (const booking of history)
+          await insert(tx, booking, booking.uncertain);
+        await tx.deliveryAccount.update({
+          where: {
+            platform_native: {
+              platform: account.platform,
+              native: account.native,
+            },
+          },
+          data: { audited: true },
+        });
+      });
+    } catch {
+      hold('account enrollment failed; reconcile existing bookings');
+    }
+  }
+
+  async claim(booking: Booking) {
+    validate(booking);
+    const { platform, native } = booking;
+    try {
+      return await this.store().$transaction(async (tx) => {
+        const lock = await tx.deliveryAccount.updateMany({
+          where: { platform, native, audited: true },
+          data: { version: { increment: 1 } },
+        });
+        if (lock.count !== 1) hold('account has not been reconciled');
+        const existing = await tx.deliveryOwner.findFirst({
+          where: {
+            OR: [
+              { draft: booking.draft },
+              {
+                original: booking.original,
+                platform,
+                native,
+                format: booking.format,
+              },
+            ],
+          },
+        });
+        if (existing)
+          return {
+            created: false,
+            owner: existing.draft,
+            phase: existing.phase,
+          };
+        const result = await insert(tx, booking);
+        return { created: true, owner: result.draft, phase: result.phase };
+      });
+    } catch {
+      hold('cannot reserve delivery; reconcile ownership');
+    }
+  }
+
+  async owner(booking: Booking) {
+    validate(booking);
+    try {
+      const {
+        draft,
+        original,
+        asset,
+        revision,
+        workspace,
+        connection,
+        platform,
+        native,
+        format,
+        transport,
+      } = booking;
+      const row = await this.store().deliveryOwner.findFirst({
+        where: {
+          draft,
+          original,
+          asset,
+          revision,
+          workspace,
+          connection,
+          platform,
+          native,
+          format,
+          transport,
+        },
+      });
+      if (!row) hold('unknown placement');
+      return row;
+    } catch {
+      hold('missing or changed delivery ownership');
+    }
+  }
+}

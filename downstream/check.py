@@ -47,6 +47,8 @@ PRISMA = [
     "--env=PRISMA_GENERATE_SKIP_AUTOINSTALL=1",
 ]
 SCHEMA = "libraries/nestjs-libraries/src/database/prisma/schema.prisma"
+DELIVERY = "downstream/delivery.prisma"
+STORE = f"--env=POSTIZ_DELIVERY_DATABASE_URL={DB}?schema=postiz_delivery"
 
 
 def git(*args: str) -> bytes:
@@ -101,6 +103,40 @@ def generate_client(fixture: Path) -> None:
     unpack(data, fixture)
 
 
+def delivery_client(fixture: Path) -> None:
+    text = (fixture / DELIVERY).read_text()
+    models = text[text.index("enum Transport {") :]
+    if "generator" in models or "datasource" in models:
+        raise ValueError("Unexpected delivery schema")
+    data = subprocess.check_output(
+        [
+            *RUN,
+            "-i",
+            "--network=none",
+            "--memory=768m",
+            "--tmpfs=/tmp:noexec,nosuid,nodev,size=64m",
+            *PRISMA,
+            STORE,
+            "--entrypoint=bash",
+            IMAGE,
+            "-ec",
+            """
+            cat > /tmp/schema.prisma
+            ln -s /app/node_modules /tmp/node_modules
+            node node_modules/prisma/build/index.js generate --schema=/tmp/schema.prisma >&2
+            tar -C /tmp --exclude='*.node' -cf - store
+            """,
+        ],
+        input=(
+            'generator client {\n  provider = "prisma-client-js"\n  output = "/tmp/store"\n}\n'
+            'datasource db {\n  provider = "postgresql"\n  url = env("POSTIZ_DELIVERY_DATABASE_URL")\n}\n'
+            + models
+        ).encode(),
+        timeout=30,
+    )
+    unpack(data, fixture)
+
+
 def prepare(tree: str, fixture: Path) -> None:
     # Test only reviewed Git objects. No home directory, .env, ignored files,
     # developer dependencies, Compose mounts or repository metadata are shared.
@@ -114,16 +150,24 @@ def prepare(tree: str, fixture: Path) -> None:
         target,
         "--",
         "pnpm-lock.yaml",
-        "package.json",
         "tsconfig.base.json",
     )
+    base = json.loads(git("show", f"{BASE}:package.json"))
+    base["scripts"]["postinstall"] += (
+        " && pnpm exec prisma generate --schema downstream/delivery.prisma"
+    )
+    if base != json.loads(git("show", f"{target}:package.json")):
+        raise ValueError("Review dependency or build changes before updating the test image")
     changes = git("diff", "--name-only", "--diff-filter=AM", BASE, target, "--", *sources)
     files = [p for p in changes.decode().splitlines() if p.endswith((".ts", ".tsx"))]
     if not any(p.endswith("/posts/direct.ts") for p in files):
         raise ValueError("Expected a downstream source tree")
-    data = git("archive", "--format=tar", target, "--", *sources, "downstream/direct.test.cjs")
+    data = git(
+        "archive", "--format=tar", target, "--", *sources, "downstream/direct.test.cjs", DELIVERY
+    )
     unpack(data, fixture)
     generate_client(fixture)
+    delivery_client(fixture)
     (fixture / "changed.json").write_text(json.dumps(files))
     fixture.chmod(0o755)
     for entry in fixture.rglob("*"):
@@ -179,6 +223,7 @@ def main():
         test = [
             "--user=65534:65534",
             QUERY,
+            STORE,
             "--memory=3300m" if args.types else "--memory=2048m",
             "--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=96m",
             "--mount",
@@ -226,27 +271,36 @@ def main():
                 if not any(line.strip() == "ready" for line in db.stdout):
                     raise RuntimeError("Isolated PostgreSQL did not start")
                 runner = [*RUN, f"--network=container:{name}", f"--env=DATABASE_URL={DB}"]
+
                 # Only the stock Prisma CLI needs its image-owned root cache.
-                subprocess.run(
-                    [
-                        *runner,
-                        "--memory=512m",
-                        "--tmpfs=/tmp:size=16m",
-                        *PRISMA,
-                        "--mount",
-                        bind,
-                        "--entrypoint=node",
-                        IMAGE,
-                        "node_modules/prisma/build/index.js",
-                        "db",
-                        "push",
-                        "--skip-generate",
-                        f"--schema=/fixture/{SCHEMA}",
-                    ],
-                    check=True,
-                    timeout=30,
-                )
+                def sync(schema):
+                    subprocess.run(
+                        [
+                            *runner,
+                            "--memory=512m",
+                            "--tmpfs=/tmp:size=16m",
+                            *PRISMA,
+                            STORE,
+                            "--mount",
+                            bind,
+                            "--entrypoint=node",
+                            IMAGE,
+                            "node_modules/prisma/build/index.js",
+                            "db",
+                            "push",
+                            "--skip-generate",
+                            f"--schema=/fixture/{schema}",
+                        ],
+                        check=True,
+                        timeout=30,
+                    )
+
+                sync(SCHEMA)
+                sync(DELIVERY)
                 subprocess.run([*runner, *test], check=True, timeout=110)
+                # Repeat the stock startup operation and prove the claims survive.
+                sync(SCHEMA)
+                subprocess.run([*runner, *test, "--recovery"], check=True, timeout=30)
             finally:
                 db.stdin.close()
                 db.wait(timeout=15)

@@ -65,6 +65,7 @@ import { AdminStatsService } from '@gitroom/nestjs-libraries/database/prisma/adm
 import { DirectDelivery } from '@gitroom/nestjs-libraries/database/prisma/posts/direct';
 import { DirectAccess } from '@gitroom/nestjs-libraries/integrations/direct.access';
 import { DirectRepository } from '@gitroom/nestjs-libraries/database/prisma/posts/direct.repository';
+import { DirectClaims } from '@gitroom/nestjs-libraries/database/prisma/posts/direct.claims';
 @Global()
 @Module({
   imports: [],
@@ -72,6 +73,7 @@ import { DirectRepository } from '@gitroom/nestjs-libraries/database/prisma/post
   providers: [
     PrismaService,
     DirectRepository,
+    DirectClaims,
     DirectAccess,
     DirectDelivery,
     PrismaRepository,

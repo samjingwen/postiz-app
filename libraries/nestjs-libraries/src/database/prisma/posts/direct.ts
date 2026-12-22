@@ -6,6 +6,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { draftId, hold } from './direct.approval';
 import { withSnapshot } from './direct.snapshot';
 import { DirectAccess } from '@gitroom/nestjs-libraries/integrations/direct.access';
+import { Booking, DirectClaims } from './direct.claims';
 import { BadBody } from '@gitroom/nestjs-libraries/integrations/social.abstract';
 import type { CreatePostDto } from '@gitroom/nestjs-libraries/dtos/posts/create.post.dto';
 
@@ -192,7 +193,8 @@ function checkValue(value: Input) {
 export class DirectDelivery {
   constructor(
     private readonly repository: DirectRepository,
-    private readonly access: DirectAccess
+    private readonly access: DirectAccess,
+    private readonly claims: DirectClaims
   ) {}
   private channel(organizationId: string, id: string) {
     requireValid(
@@ -211,7 +213,64 @@ export class DirectDelivery {
       if (Array.isArray(post?.value))
         for (const item of post.value) rejectDirect(item?.id);
     }
-    if (!body.posts.some((post: Input) => marked(post?.settings))) return false;
+    if (!body.posts.some((post: Input) => marked(post?.settings))) {
+      if (process.env.POSTIZ_DIRECT_LEDGER === 'v1') {
+        for (const post of body.posts) {
+          if (
+            !Array.isArray(post?.value) ||
+            !post.value.some(
+              (v: Input) =>
+                Array.isArray(v.image) &&
+                v.image.some((m: Input) =>
+                  /\.(mp4|mov|webm)(?:$|[?#])/i.test(m?.path)
+                )
+            )
+          )
+            continue;
+          const channel = await this.channel(org, post.integration?.id);
+          if (
+            channel &&
+            ['facebook', 'instagram'].includes(channel.providerIdentifier)
+          ) {
+            const historic = await this.claims.hosted(
+              {
+                platform: channel.providerIdentifier,
+                native: channel.internalId,
+              },
+              org,
+              channel.id,
+              post.value[0]?.id
+            );
+            if (historic) {
+              const existing = await this.repository.current(
+                org,
+                post.value[0].id
+              );
+              const format =
+                post.settings?.post_type === 'story' ? 'story' : 'reel';
+              requireValid(
+                existing &&
+                  existing.integrationId === channel.id &&
+                  ['DRAFT', 'QUEUE'].includes(existing.state) &&
+                  existing.image &&
+                  !body.republish &&
+                  !body.inter &&
+                  post.value.length === 1 &&
+                  isDeepStrictEqual(
+                    JSON.parse(existing.image),
+                    post.value[0].image.map((media: Input) =>
+                      JSON.parse(JSON.stringify(media))
+                    )
+                  ) &&
+                  format === historic.format,
+                'hosted placement changed; reconcile ownership'
+              );
+            }
+          }
+        }
+      }
+      return false;
+    }
     requireValid(
       body.type === 'draft' &&
         body.posts.length === 1 &&
@@ -274,7 +333,11 @@ export class DirectDelivery {
       integration: { ...draft.integration, directDraft: id },
     };
   }
-  async verify(org: string, id: string, channel?: Integration) {
+  async verify(
+    org: string,
+    id: string,
+    channel?: Integration
+  ): Promise<Booking> {
     requireValid(identifier(org) && draftId.test(id), 'invalid placement');
     const draft = await this.repository.current(org, id);
     requireValid(
@@ -333,14 +396,28 @@ export class DirectDelivery {
             ),
           'draft changed during validation'
         );
-        return verified.revision;
+        return {
+          draft: id,
+          original: verified.grant.original,
+          asset: verified.grant.asset,
+          revision: verified.revision,
+          platform: destination.platform,
+          native: destination.native,
+          workspace: org,
+          connection: draft.integrationId,
+          format: destination.format,
+          transport: 'direct',
+        };
       }
     );
   }
 
   async changeStatus(org: string, id: string, status: 'draft' | 'schedule') {
     if (status === 'schedule') {
-      await this.verify(org, id);
+      const booking = await this.verify(org, id);
+      const reservation = await this.claims.claim(booking);
+      if (!reservation.created)
+        hold('existing booking; reconcile before scheduling');
       hold('provider not qualified');
     }
     requireValid(status === 'draft', 'invalid transition');
@@ -362,7 +439,10 @@ export class DirectDelivery {
           (channel as Input).directDraft === id,
         'invalid workflow reference'
       );
-      await this.verify(channel.organizationId, id, channel);
+      const booking = await this.verify(channel.organizationId, id, channel);
+      const owner = await this.claims.owner(booking);
+      if (owner.phase !== 'reserved')
+        hold('existing attempt; reconcile before delivery');
     } catch (error) {
       const message =
         error instanceof BadRequestException

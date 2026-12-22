@@ -16,6 +16,7 @@ fs.symlinkSync('/app/node_modules', `${root}/node_modules`);
 fs.copyFileSync('/app/tsconfig.base.json', `${root}/tsconfig.base.json`);
 for (const dir of [
   'client',
+  'store',
   'libraries',
   'apps/backend/src',
   'apps/frontend/src',
@@ -25,7 +26,11 @@ for (const dir of [
 }
 process.chdir(root);
 const load = createRequire(`${root}/test.cjs`);
-const paths = { ...load('./tsconfig.base.json').compilerOptions.paths, '@prisma/client': ['client'] };
+const paths = {
+  ...load('./tsconfig.base.json').compilerOptions.paths,
+  '@prisma/client': ['client'],
+  '@postiz/delivery-store': ['store'],
+};
 if (process.argv.includes('--check')) {
   const ts = load('typescript');
   const group = process.argv.at(-1);
@@ -81,6 +86,7 @@ load('reflect-metadata');
 const lib = '@gitroom/nestjs-libraries';
 const { PrismaService } = load(`${lib}/database/prisma/prisma.service`);
 const { DirectDelivery } = load(`${lib}/database/prisma/posts/direct`);
+const { DirectClaims } = load(`${lib}/database/prisma/posts/direct.claims`);
 const { DirectRepository } = load(`${lib}/database/prisma/posts/direct.repository`);
 const { DirectAccess } = load(`${lib}/integrations/direct.access`);
 const { IntegrationRepository } = load(`${lib}/database/prisma/integrations/integration.repository`);
@@ -100,7 +106,30 @@ const { PostActivity } = load('@gitroom/orchestrator/activities/post.activity');
 const { FacebookProvider } = load(`${lib}/integrations/social/facebook.provider`);
 const { InstagramProvider } = load(`${lib}/integrations/social/instagram.provider`);
 const db = new PrismaService();
-const direct = new DirectDelivery(new DirectRepository(db), { verify: async () => {} });
+process.env.POSTIZ_DIRECT_LEDGER = 'v1';
+const claims = new DirectClaims();
+const syntheticBooking = {
+  draft: 'recovery',
+  original: sha('history'),
+  asset: sha('previous cut'),
+  revision: sha('previous decision'),
+  platform: 'facebook',
+  workspace: 'lab',
+  connection: 'secondary',
+  native: '90009',
+  format: 'reel',
+  transport: 'hosted',
+};
+if (process.argv.includes('--recovery')) {
+  test('official schema startup preserves independent uncertain claims and legacy posts', async () => {
+    assert.equal((await claims.owner(syntheticBooking)).phase, 'uncertain');
+    assert.ok((await db.post.count()) > 0);
+    await claims.onModuleDestroy();
+    await db.$disconnect();
+  });
+  return;
+}
+const direct = new DirectDelivery(new DirectRepository(db), { verify: async () => {} }, claims);
 const pin = {
   workspace: 'lab',
   connection: 'fb',
@@ -229,6 +258,7 @@ before(async () => {
   });
 });
 after(async () => {
+  await claims.onModuleDestroy();
   await db.$disconnect();
 });
 
@@ -365,8 +395,8 @@ test('legacy draft and pending activities retain the stock paths with an allowli
 test('scheduling requires an independent matching decision; a good grant still needs a qualified provider', async () => {
   const { id, row, grant, path, save } = await approved();
   const schedule = () => api.changePostStatus(org, id, { status: 'schedule' });
-  assert.equal(await direct.verify(org.id, id), sha(fs.readFileSync(path)));
-  await assert.rejects(schedule(), /provider not qualified/);
+  assert.equal((await direct.verify(org.id, id)).revision, sha(fs.readFileSync(path)));
+  await assert.rejects(schedule(), /reconcile ownership/);
   for (const change of [
     { approved: false },
     { approvedBy: 'Creator' },
@@ -401,7 +431,7 @@ test('scheduling requires an independent matching decision; a good grant still n
 
 test('a queued job cannot outlive its grant, change cut, switch channel or survive cancellation', async () => {
   const { id, row, grant, path, save } = await approved();
-  const revision = await direct.verify(org.id, id);
+  const { revision } = await direct.verify(org.id, id);
   const settings = JSON.stringify({ ...grant.settings, direct_revision: revision });
   await edit(id, { state: 'QUEUE', settings });
   const list = await activity.getPostsList(org.id, id);
@@ -411,8 +441,8 @@ test('a queued job cannot outlive its grant, change cut, switch channel or survi
   const clock = Date.now;
   try {
     Date.now = () => grant.publishAt;
-    assert.equal(await direct.verify(org.id, id, channel), revision);
-    await assert.rejects(dispatch(), /provider not qualified/);
+    assert.equal((await direct.verify(org.id, id, channel)).revision, revision);
+    await assert.rejects(dispatch(), /missing or changed delivery ownership/);
     for (const key of ['asset', 'original', 'subtitles', 'rights', 'review', 'decision']) {
       save({ [key]: sha('different') });
       await assert.rejects(dispatch(), /changed after scheduling/);
@@ -656,7 +686,7 @@ test('encrypted connection recovery, narrow renewal, reconnect and redaction', a
     await recover().verify(pin);
     assert.equal(renewals, 1);
     const { id } = await approved();
-    const gated = new DirectDelivery(new DirectRepository(db), guard);
+    const gated = new DirectDelivery(new DirectRepository(db), guard, claims);
     const revision = await gated.verify(org.id, id);
     const workflow = await gated.reference(org.id, id);
     provider.directAccess.inspect = async () => {
@@ -681,6 +711,120 @@ test('encrypted connection recovery, narrow renewal, reconnect and redaction', a
       disabled: start.disabled,
       refreshNeeded: start.refreshNeeded,
     });
+  }
+});
+
+test('incomplete history holds; a hosted or uncertain booking prevents a replacement', async () => {
+  const row = syntheticBooking;
+  const history = [{ ...row, uncertain: true }];
+  await assert.rejects(claims.claim(row), /reconcile/);
+  await assert.rejects(claims.enroll(row, ['recovery', 'unmapped'], history), /unreconciled/);
+  await claims.enroll(row, ['recovery'], history);
+  await assert.rejects(claims.enroll(row, [], []), /enrollment failed/);
+  const result = await claims.claim({
+    ...row,
+    draft: 'replacement',
+    transport: 'direct',
+    revision: sha('edit'),
+  });
+  assert.deepEqual(result, { created: false, owner: 'recovery', phase: 'uncertain' });
+  await assert.rejects(claims.owner({ ...row, revision: sha('changed') }), /ownership/);
+  assert.equal((await claims.owner(row)).phase, 'uncertain');
+});
+
+test('one owner survives racing transports, alternate edits, duplicate draft ids and fresh clients', async () => {
+  const row = {
+    ...syntheticBooking,
+    original: sha('other work'),
+    asset: sha('other asset'),
+    draft: 'race-1',
+  };
+  const other = new DirectClaims();
+  try {
+    const jobs = Array.from({ length: 8 }, (_, i) => ({
+      ...row,
+      draft: `race-${i}`,
+      transport: i % 2 ? 'direct' : 'hosted',
+      revision: sha('revision' + i),
+      connection: `channel-${i}`,
+      asset: sha('version' + i),
+    }));
+    const outcomes = await Promise.all(jobs.map((job, i) => (i % 2 ? other : claims).claim(job)));
+    assert.equal(outcomes.filter((x) => x.created).length, 1);
+    assert.equal(new Set(outcomes.map((x) => x.owner)).size, 1);
+    const winner = jobs.find((job) => job.draft === outcomes[0].owner);
+    assert.equal((await claims.claim(winner)).created, false);
+    assert.equal(
+      (await other.claim({ ...winner, original: sha('new'), asset: sha('new-cut') })).created,
+      false
+    );
+    await assert.rejects(
+      other.claim({ ...winner, draft: 'changed-original', original: sha('new') }),
+      /reconcile/
+    );
+    assert.equal(
+      (await claims.claim({ ...winner, draft: 'separate-story', format: 'story' })).created,
+      true
+    );
+    assert.equal((await other.owner(winner)).phase, 'reserved');
+  } finally {
+    await other.onModuleDestroy();
+  }
+});
+
+test('the API gates both transports and the worker checks the exact reserved revision', async () => {
+  const first = await approved();
+  const second = await approved();
+  const legacy = await db.post.findFirst({
+    where: { integrationId: 'fb', NOT: { id: { startsWith: 'mdv_' } } },
+  });
+  assert.ok(legacy);
+  await claims.enroll(
+    pin,
+    [legacy.id],
+    [
+      {
+        ...syntheticBooking,
+        native: pin.native,
+        connection: pin.connection,
+        draft: legacy.id,
+        uncertain: false,
+      },
+    ]
+  );
+  const schedule = (id) => api.changePostStatus(org, id, { status: 'schedule' });
+  await assert.rejects(schedule(first.id), /provider not qualified/);
+  const booking = await direct.verify(org.id, first.id);
+  assert.equal((await claims.owner(booking)).phase, 'reserved');
+  await assert.rejects(schedule(second.id), /existing booking/);
+  await assert.rejects(schedule(first.id), /existing booking/);
+  const hosted = draft();
+  delete hosted.posts[0].settings.direct_upload;
+  await assert.rejects(api.createPost(org, hosted), /hosted booking/);
+  hosted.posts[0].value[0].id = legacy.id;
+  assert.equal(await direct.validate(org.id, hosted), false);
+  hosted.posts[0].value[0].image[0].id = 'different-video';
+  await assert.rejects(api.createPost(org, hosted), /hosted placement changed/);
+  assert.deepEqual(await get(legacy.id), legacy);
+  const clock = Date.now;
+  try {
+    await edit(first.id, {
+      state: 'QUEUE',
+      settings: JSON.stringify({ ...first.grant.settings, direct_revision: booking.revision }),
+    });
+    Date.now = () => first.grant.publishAt;
+    const list = await activity.getPostsList(org.id, first.id);
+    await assert.rejects(
+      activity.postSocialPending(list[0].integration, list),
+      /provider not qualified/
+    );
+    first.save({ original: sha('another original') });
+    await assert.rejects(
+      activity.postSocialPending(list[0].integration, list),
+      /changed after scheduling/
+    );
+  } finally {
+    Date.now = clock;
   }
 });
 

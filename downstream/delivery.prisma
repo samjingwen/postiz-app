@@ -1,0 +1,71 @@
+// AGPL-3.0-only. Local Postiz change, 2026-12-22.
+// Generate separately. Never point this schema at the stock public schema.
+generator client {
+  provider = "prisma-client-js"
+  output   = "../node_modules/@postiz/delivery-store"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("POSTIZ_DELIVERY_DATABASE_URL")
+}
+
+enum Transport {
+  direct
+  hosted
+}
+
+enum Phase {
+  reserved
+  starting
+  started
+  transferring
+  processing
+  ready
+  publishing
+  confirming
+  confirmed
+  held
+  uncertain
+  cancelled
+}
+
+// One account across all connections and workspaces.
+model DeliveryAccount {
+  platform String
+  native   String
+  audited  Boolean @default(false)
+  version  Int     @default(0)
+
+  @@id([platform, native])
+}
+
+// A changed revision, hook or connection does not create another slot.
+model DeliveryOwner {
+  draft       String    @id
+  original    String
+  asset       String
+  revision    String
+  workspace   String
+  connection  String
+  platform    String
+  native      String
+  format      String
+  transport   Transport
+  phase       Phase     @default(reserved)
+  version     Int       @default(0)
+  session     String?
+  offset      Int       @default(0)
+  release     String?
+  publishedAt DateTime?
+  updatedAt   DateTime  @updatedAt
+
+  @@unique([original, platform, native, format])
+  @@unique([platform, native, release])
+  @@index([platform, native, phase])
+}
+
+model DeliveryAsset {
+  asset    String @id
+  original String
+}
