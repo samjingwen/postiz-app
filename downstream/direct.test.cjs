@@ -1301,6 +1301,7 @@ test('Page Reel from schedule through pending activities, lost finish and verifi
     login: 'facebook',
     grantType: 'page',
     disclosureSupported: true,
+    reelReadbackVerified: true,
     quota: { checkedAt: Date.now(), used: 2, limit: 30 },
   };
   const calls = { start: 0, transfer: 0, finish: 0 };
@@ -1367,6 +1368,7 @@ test('Page Reel from schedule through pending activities, lost finish and verifi
     for (const change of [
       { tasks: [] },
       { disclosureSupported: false },
+      { reelReadbackVerified: false },
       { grantType: 'user' },
       { quota: { used: 30, limit: 30 } },
     ]) {
@@ -1404,6 +1406,101 @@ test('Page Reel from schedule through pending activities, lost finish and verifi
     await worker.updatePost(id, result.postId, result.releaseURL);
     assert.equal((await get(id)).publishedAt.getTime(), grant.publishAt);
     assert.deepEqual(calls, { start: 1, transfer: 1, finish: 1 });
+  } finally {
+    Date.now = clock;
+    delete process.env.POSTIZ_DIRECT_DISPATCH;
+  }
+});
+
+test('a reviewed exempt Page Reel needs no label field, while its caption and release evidence remain exact', async () => {
+  const f = await approved();
+  const { id, grant, save, video } = f;
+  const cut = Buffer.concat([bytes, Buffer.from([0, 0, 0, 9, 102, 114, 101, 101, 7])]);
+  Object.assign(grant, {
+    original: sha('illustration'),
+    asset: sha(cut),
+    bytes: cut.length,
+    settings: { ...grant.settings, made_with_ai: false },
+    publishAt: Math.ceil(grant.publishAt / 1000) * 1000,
+  });
+  await edit(id, { settings: JSON.stringify(grant.settings), publishDate: new Date(grant.publishAt) });
+  replace(video, cut);
+  save();
+  const proof = {
+    native: pin.native,
+    account: 'page',
+    tasks: ['CREATE_CONTENT'],
+    login: 'facebook',
+    grantType: 'page',
+    disclosureSupported: false,
+    reelReadbackVerified: true,
+    quota: { checkedAt: Date.now(), used: 1, limit: 30 },
+  };
+  const provider = new FacebookProvider();
+  const factory = provider.directUpload;
+  let finished = 0,
+    transferred = 0;
+  provider.directUpload = (ctx) =>
+    factory(ctx, async (url, init) => {
+      const u = new URL(url);
+      if (u.hostname === 'rupload.facebook.com') {
+        const data = [];
+        for await (const chunk of init.body) data.push(chunk);
+        assert.deepEqual(Buffer.concat(data), cut);
+        transferred++;
+        return Response.json({ success: true });
+      }
+      if (init.method === 'POST') {
+        if (init.body.get('upload_phase') === 'start')
+          return Response.json({
+            video_id: '87555',
+            upload_url: 'https://rupload.facebook.com/video-upload/87555',
+          });
+        assert.equal(init.body.has('is_ai_generated'), false);
+        assert.equal(init.body.get('description'), f.row.content);
+        finished++;
+        return Response.json({ success: true });
+      }
+      assert.equal(u.searchParams.get('fields').includes('is_ai_generated'), false);
+      if (u.pathname.endsWith('/video_reels')) return Response.json({ data: [{ id: '87555' }] });
+      return Response.json({
+        id: '87555',
+        from: { id: pin.native },
+        permalink_url: '/reel/87555/',
+        status: {
+          video_status: 'ready',
+          uploading_phase: { status: 'complete' },
+          processing_phase: { status: 'complete' },
+          publishing_phase: finished
+            ? { status: 'completed', publish_status: 'published', publish_time: grant.publishAt / 1000 }
+            : { status: 'not_started' },
+        },
+      });
+    });
+  const { api, worker, starts } = harness(provider, proof);
+  const schedule = () => api.changePostStatus(org, id, { status: 'schedule' });
+  const clock = Date.now;
+  try {
+    process.env.POSTIZ_DIRECT_DISPATCH = 'v1';
+    await assert.rejects(schedule(), /explicitly establish/);
+    save({ disclosureNotRequired: true });
+    proof.reelReadbackVerified = false;
+    await assert.rejects(schedule(), /evidence/);
+    proof.reelReadbackVerified = true;
+    assert.equal(starts.length, 0);
+    await schedule();
+    Date.now = () => grant.publishAt + 1000;
+    proof.quota.checkedAt = Date.now();
+    const list = await worker.getPostsList(org.id, id);
+    const channel = list[0].integration;
+    const [pending] = await worker.postSocialPending(channel, list);
+    for (let n = 0; n < 2; n++) {
+      assert.equal((await worker.checkPostStatus(channel, pending.pendingData)).status, 'ready');
+      await worker.finalizePost(channel, pending.pendingData);
+    }
+    assert.equal((await worker.checkPostStatus(channel, pending.pendingData)).postId, '87555');
+    assert.equal(finished, 1);
+    assert.equal(transferred, 1);
   } finally {
     Date.now = clock;
     delete process.env.POSTIZ_DIRECT_DISPATCH;

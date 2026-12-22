@@ -17,13 +17,14 @@ type Receipt = {
   publishedAt: Date;
   permalink: string;
   public: boolean;
-  disclosure: boolean;
+  disclosure: boolean | null;
 };
 export type Limit = {
   bytes: number;
   from: number;
   until: number;
   disclosure: boolean;
+  disclosureNotRequired?: boolean;
 };
 
 // Each call is a single provider operation. No HTTP mutations are retried by
@@ -184,7 +185,14 @@ export class DirectAttempt {
           proof.native !== row.native ||
           proof.format !== row.format ||
           proof.public !== true ||
-          proof.disclosure !== limits.disclosure ||
+          (proof.disclosure !== limits.disclosure &&
+            !(
+              booking.platform === 'facebook' &&
+              booking.format === 'reel' &&
+              limits.disclosureNotRequired === true &&
+              limits.disclosure === false &&
+              proof.disclosure === null
+            )) ||
           !Number.isFinite(proof.publishedAt?.getTime()) ||
           proof.publishedAt.getTime() < limits.from ||
           proof.publishedAt.getTime() >= limits.until ||

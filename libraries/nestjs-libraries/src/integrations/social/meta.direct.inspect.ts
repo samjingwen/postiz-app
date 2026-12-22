@@ -299,9 +299,10 @@ export async function inspectMeta(
       account: 'page' as const,
       login: 'facebook' as const,
       quota,
-      disclosureSupported:
+      disclosureSupported: flags.disclosure === true,
+      reelReadbackVerified:
         pin.format === 'reel' &&
-        flags.disclosure === true &&
+        flags.reelMembership === true &&
         flags.completed === true &&
         flags.ready === true &&
         flags.videoOwner === true &&

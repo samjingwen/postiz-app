@@ -42,6 +42,7 @@ const grant = z
     producer: id,
     approvedBy: id,
     approved: z.literal(true),
+    disclosureNotRequired: z.literal(true).optional(),
     story: z
       .object({
         separate: z.literal(true),
@@ -100,6 +101,13 @@ export function approval(
   if (!parsed.success) hold('incomplete approval');
   const g = parsed.data;
   const dest = target.destination;
+  if (
+    g.platform === 'facebook' &&
+    g.format === 'reel' &&
+    (g.settings.made_with_ai === false) !== (g.disclosureNotRequired === true)
+  ) {
+    hold('approval must explicitly establish whether disclosure is required');
+  }
   if (
     g.approvedBy.toLowerCase() === g.producer.toLowerCase() ||
     g.draft !== target.id ||

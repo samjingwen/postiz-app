@@ -22,12 +22,18 @@ export function pageVideo(
     !proof.tasks?.includes('CREATE_CONTENT')
   )
     hold('Page or content creation access unverified');
+  const story = pin.format === 'story';
+  if (!story && proof.reelReadbackVerified !== true)
+    hold('Page Reel publication evidence unavailable');
+  const disclose = grant.settings.made_with_ai;
+  const exempt =
+    !story && disclose === false && grant.disclosureNotRequired === true;
   if (
-    proof.disclosureSupported !== true ||
-    typeof grant.settings.made_with_ai !== 'boolean'
+    typeof disclose !== 'boolean' ||
+    (!exempt && proof.disclosureSupported !== true) ||
+    (!story && !disclose && !exempt)
   )
     hold('native disclosure unavailable');
-  const story = pin.format === 'story';
   if (grant.durationMs < 3000 || grant.durationMs > (story ? 60000 : 90000))
     hold('unsupported Page video duration');
   if (
@@ -107,7 +113,7 @@ export function pageVideo(
           upload_phase: 'finish',
           video_id: session.id,
           ...(!story ? { video_state: 'PUBLISHED', description: content } : {}),
-          is_ai_generated: String(grant.settings.made_with_ai),
+          ...(exempt ? {} : { is_ai_generated: String(disclose) }),
         },
         grant.windowEnd,
         capacity
@@ -129,7 +135,9 @@ export function pageVideo(
         token,
         session.id,
         '',
-        'id,from,status,permalink_url,is_ai_generated'
+        exempt
+          ? 'id,from,status,permalink_url'
+          : 'id,from,status,permalink_url,is_ai_generated'
       );
       const status = video.status as Record<string, any>;
       const phase = status?.publishing_phase;
@@ -144,7 +152,7 @@ export function pageVideo(
         phase.error ||
         phase.errors?.length ||
         !publishedAt ||
-        typeof video.is_ai_generated !== 'boolean'
+        (!exempt && typeof video.is_ai_generated !== 'boolean')
       )
         return null;
       if (story) {
@@ -173,7 +181,7 @@ export function pageVideo(
           native: creator.id,
           format: 'story',
           public: true,
-          disclosure: video.is_ai_generated,
+          disclosure: video.is_ai_generated as boolean,
           publishedAt,
           permalink: match.url,
         };
@@ -194,7 +202,7 @@ export function pageVideo(
         native: creator.id,
         format: 'reel',
         public: true,
-        disclosure: video.is_ai_generated,
+        disclosure: exempt ? null : (video.is_ai_generated as boolean),
         publishedAt,
         permalink,
       };

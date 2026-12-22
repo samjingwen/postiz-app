@@ -30,6 +30,7 @@ export interface AccessCheck {
     consentUntil: number;
     tasks?: string[];
     disclosureSupported?: boolean;
+    reelReadbackVerified?: boolean;
     quota?: { used: number; limit: number; checkedAt: number };
     login?: 'facebook' | 'business' | 'standalone';
     grantType?: 'page' | 'user' | 'system';

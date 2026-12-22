@@ -596,6 +596,7 @@ export class DirectDelivery {
                 from: g.publishAt,
                 until: g.windowEnd,
                 disclosure: g.settings.made_with_ai as boolean,
+                disclosureNotRequired: g.disclosureNotRequired === true,
               },
               ops,
               readsOnly
