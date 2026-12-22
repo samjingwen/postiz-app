@@ -1,3 +1,4 @@
+// Modified 2026-12-22: require encrypted grants for direct uploads (AGPL-3.0-only).
 import { PrismaRepository } from '@gitroom/nestjs-libraries/database/prisma/prisma.service';
 import { Injectable } from '@nestjs/common';
 import { createHash } from 'crypto';
@@ -725,6 +726,21 @@ export class IntegrationRepository {
         },
       })
     );
+  }
+
+  // Worker-internal only. Unlike ordinary reads this must not accept a
+  // legacy plaintext grant or trigger a migration as a side effect.
+  async directConnection(organizationId: string, id: string) {
+    if (!this._encryptionService.canEncrypt()) return null;
+    const row = await this._integration.model.integration.findFirst({
+      where: {
+        id, organizationId, deletedAt: null, disabled: false,
+        refreshNeeded: false, inBetweenSteps: false,
+      },
+    });
+    if (!row || !this._encryptionService.isEncrypted(row.token) ||
+        (row.refreshToken && !this._encryptionService.isEncrypted(row.refreshToken))) return null;
+    return this.decryptTokens(row);
   }
 
   async getIntegrationForOrder(

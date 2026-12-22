@@ -82,6 +82,10 @@ const lib = '@gitroom/nestjs-libraries';
 const { PrismaService } = load(`${lib}/database/prisma/prisma.service`);
 const { DirectDelivery } = load(`${lib}/database/prisma/posts/direct`);
 const { DirectRepository } = load(`${lib}/database/prisma/posts/direct.repository`);
+const { DirectAccess } = load(`${lib}/integrations/direct.access`);
+const { IntegrationRepository } = load(`${lib}/database/prisma/integrations/integration.repository`);
+const { EncryptionService } = load(`${lib}/services/encryption.service`);
+const { RefreshIntegrationService } = load(`${lib}/integrations/refresh.integration.service`);
 const { withSnapshot } = load(`${lib}/database/prisma/posts/direct.snapshot`);
 const { sha } = load(`${lib}/database/prisma/posts/direct.approval`);
 const { PostsService } = load(`${lib}/database/prisma/posts/posts.service`);
@@ -96,7 +100,7 @@ const { PostActivity } = load('@gitroom/orchestrator/activities/post.activity');
 const { FacebookProvider } = load(`${lib}/integrations/social/facebook.provider`);
 const { InstagramProvider } = load(`${lib}/integrations/social/instagram.provider`);
 const db = new PrismaService();
-const direct = new DirectDelivery(new DirectRepository(db));
+const direct = new DirectDelivery(new DirectRepository(db), { verify: async () => {} });
 const pin = {
   workspace: 'lab',
   connection: 'fb',
@@ -525,6 +529,159 @@ test('wrong workspace, unsafe storage, symlinks, writes and replacement fail bef
   fs.renameSync(folder, folder + '-moved');
   fs.symlinkSync(folder + '-moved', folder);
   await reject();
+});
+
+test('stock Meta providers do not silently substitute an unsupported grant or refresh', async () => {
+  const guard = new DirectAccess(null, manager, null);
+  for (const dest of [pin, ig]) {
+    const provider = manager.getSocialIntegration(dest.platform);
+    assert.equal((await provider.refreshToken('synthetic')).accessToken, '');
+    await assert.rejects(guard.verify(dest), /provider not qualified/);
+  }
+});
+
+test('encrypted connection recovery, narrow renewal, reconnect and redaction', async () => {
+  const { randomBytes } = require('node:crypto');
+  const secret = randomBytes(24).toString('hex');
+  const key = randomBytes(32).toString('base64');
+  const logs = [];
+  const originals = { log: console.log, warn: console.warn, error: console.error };
+  for (const method of Object.keys(originals))
+    console[method] = (...data) => logs.push(JSON.stringify(data));
+  const scopes = ['pages_show_list', 'pages_read_engagement', 'pages_manage_posts'];
+  const update = (data) => db.integration.update({ where: { id: 'fb' }, data });
+  const start = await channels.getIntegrationById(org.id, 'fb');
+  try {
+    process.env.ENCRYPTION_PROVIDER = 'local';
+    process.env.ENCRYPTION_KEY = key;
+    const crypto = new EncryptionService();
+    await crypto.onModuleInit();
+    const credentials = await crypto.encryptFields({ token: secret, refreshToken: secret + '-renew' }, [
+      'token',
+      'refreshToken',
+    ]);
+    assert.ok(crypto.isEncrypted(credentials.token));
+    const future = () => Date.now() + 600000;
+    const reset = () =>
+      update({
+        ...credentials,
+        tokenExpiration: new Date(future()),
+        scopes: JSON.stringify(scopes),
+        disabled: false,
+        internalId: pin.native,
+        refreshNeeded: false,
+      });
+    await reset();
+    const proof = () => ({
+      active: true,
+      expiresAt: future(),
+      consentUntil: future(),
+      native: pin.native,
+      account: 'page',
+      canCreate: true,
+      scopes,
+    });
+    let observed = proof();
+    let inspected = 0,
+      renewals = 0;
+    const provider = {
+      directAccess: {
+        renewal: 'reconnect',
+        async inspect(token) {
+          inspected++;
+          if (!token.startsWith(secret)) throw new Error('test grant changed');
+          return observed;
+        },
+      },
+      async refreshToken() {
+        renewals++;
+        return {
+          id: pin.native,
+          accessToken: secret + '-new',
+          refreshToken: secret + '-renew',
+          expiresIn: 600,
+        };
+      },
+    };
+    const providers = { getSocialIntegration: () => provider };
+    const refresh = new RefreshIntegrationService(providers, {
+      async createOrUpdateIntegration(...args) {
+        await update({ token: await crypto.encrypt(args[8]), tokenExpiration: new Date(future()) });
+      },
+    });
+    const recover = () =>
+      new DirectAccess(
+        new IntegrationRepository(...Array(6).fill({ model: db }), new EncryptionService()),
+        providers,
+        refresh
+      );
+    const guard = recover();
+    assert.equal(await guard.verify(pin), undefined);
+    assert.equal(await recover().verify(pin), undefined);
+    assert.equal(inspected, 2);
+    process.env.ENCRYPTION_KEY = randomBytes(32).toString('base64');
+    await assert.rejects(recover().verify(pin), /encrypted connection unavailable/);
+    process.env.ENCRYPTION_KEY = key;
+    for (const invalid of [
+      { scopes: '[]' },
+      { scopes: null },
+      { token: 'unencrypted' },
+      { disabled: true },
+      { refreshNeeded: true },
+      { internalId: '90003' },
+    ]) {
+      await update(invalid);
+      await assert.rejects(guard.verify(pin), /reconnect|identity changed/);
+      await reset();
+    }
+    for (const fail of [
+      { active: false },
+      { expiresAt: Date.now() - 1 },
+      { consentUntil: 0 },
+      { account: 'personal' },
+      { native: '90004' },
+      { canCreate: false },
+      { scopes: scopes.slice(1) },
+    ]) {
+      observed = { ...proof(), ...fail };
+      await assert.rejects(guard.verify(pin), /reconnect|permissions changed/);
+    }
+    observed = proof();
+    await update({ tokenExpiration: new Date(1) });
+    await assert.rejects(guard.verify(pin), /reconnect/);
+    assert.equal(renewals, 0);
+    provider.directAccess.renewal = 'postiz';
+    await guard.verify(pin);
+    assert.equal(renewals, 1);
+    await recover().verify(pin);
+    assert.equal(renewals, 1);
+    const { id } = await approved();
+    const gated = new DirectDelivery(new DirectRepository(db), guard);
+    const revision = await gated.verify(org.id, id);
+    const workflow = await gated.reference(org.id, id);
+    provider.directAccess.inspect = async () => {
+      throw new Error(`Authorization: ${secret}`);
+    };
+    await assert.rejects(gated.verify(org.id, id), (error) => {
+      logs.push(JSON.stringify(error), error.message);
+      return error.message.includes('could not verify');
+    });
+    const output = JSON.stringify([workflow, revision, logs]);
+    assert.ok(!output.includes(secret) && !output.includes(key) && !output.includes(credentials.token));
+  } finally {
+    Object.assign(console, originals);
+    delete process.env.ENCRYPTION_PROVIDER;
+    delete process.env.ENCRYPTION_KEY;
+    await update({
+      token: start.token,
+      refreshToken: start.refreshToken,
+      tokenExpiration: start.tokenExpiration,
+      internalId: start.internalId,
+      scopes: start.scopes,
+      disabled: start.disabled,
+      refreshNeeded: start.refreshNeeded,
+    });
+  }
 });
 
 test('composer opts in explicitly, retains a held choice and locks saved drafts', async () => {

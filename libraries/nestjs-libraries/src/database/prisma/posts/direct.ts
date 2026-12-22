@@ -5,6 +5,7 @@ import { Channel, DirectRepository } from './direct.repository';
 import { isDeepStrictEqual } from 'node:util';
 import { draftId, hold } from './direct.approval';
 import { withSnapshot } from './direct.snapshot';
+import { DirectAccess } from '@gitroom/nestjs-libraries/integrations/direct.access';
 import { BadBody } from '@gitroom/nestjs-libraries/integrations/social.abstract';
 import type { CreatePostDto } from '@gitroom/nestjs-libraries/dtos/posts/create.post.dto';
 
@@ -189,7 +190,10 @@ function checkValue(value: Input) {
 
 @Injectable()
 export class DirectDelivery {
-  constructor(private readonly repository: DirectRepository) {}
+  constructor(
+    private readonly repository: DirectRepository,
+    private readonly access: DirectAccess
+  ) {}
   private channel(organizationId: string, id: string) {
     requireValid(
       identifier(id) && identifier(organizationId),
@@ -314,6 +318,7 @@ export class DirectDelivery {
       stored,
       media.path,
       async (verified) => {
+        await this.access.verify(destination);
         // Hashing may take time. Re-read eligibility before allowing a transition.
         const current = await this.repository.current(org, id);
         requireValid(

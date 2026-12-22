@@ -1,4 +1,6 @@
+// Modified 2026-12-22: optional direct delivery capability (AGPL-3.0-only).
 import { Integration } from '@prisma/client';
+import type { AccessCheck } from '../direct.access';
 
 export interface ClientInformation {
   client_id: string;
@@ -6,6 +8,7 @@ export interface ClientInformation {
   instanceUrl: string;
 }
 export interface IAuthenticator {
+  directAccess?: AccessCheck;
   authenticate(
     params: {
       code: string;
