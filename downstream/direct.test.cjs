@@ -398,7 +398,7 @@ test('scheduling requires an independent matching decision; a good grant still n
   const { id, row, grant, path, save } = await approved();
   const schedule = () => api.changePostStatus(org, id, { status: 'schedule' });
   assert.equal((await direct.verify(org.id, id)).revision, sha(fs.readFileSync(path)));
-  await assert.rejects(schedule(), /reconcile ownership/);
+  await assert.rejects(schedule(), /provider not qualified/);
   for (const change of [
     { approved: false },
     { approvedBy: 'Creator' },
@@ -797,9 +797,10 @@ test('the API gates both transports and the worker checks the exact reserved rev
   const schedule = (id) => api.changePostStatus(org, id, { status: 'schedule' });
   await assert.rejects(schedule(first.id), /provider not qualified/);
   const booking = await direct.verify(org.id, first.id);
+  assert.equal((await claims.claim(booking)).created, true);
   assert.equal((await claims.owner(booking)).phase, 'reserved');
-  await assert.rejects(schedule(second.id), /existing booking/);
-  await assert.rejects(schedule(first.id), /existing booking/);
+  assert.equal((await claims.claim(await direct.verify(org.id, second.id))).created, false);
+  assert.equal((await claims.claim(booking)).created, false);
   const hosted = draft();
   delete hosted.posts[0].settings.direct_upload;
   await assert.rejects(api.createPost(org, hosted), /hosted booking/);
@@ -1219,6 +1220,188 @@ test('concurrent transfer slots are shared by native account across connections 
     });
   });
   assert.equal(await claims.withSlot(b, async () => 42), 42);
+});
+
+function harness(provider, proof) {
+  const starts = [];
+  const temporal = {
+    client: {
+      getRawClient: () => ({
+        workflow: { start: async (name, options) => starts.push({ name, options }) },
+      }),
+    },
+  };
+  const scopes = [
+    'pages_show_list',
+    'pages_read_engagement',
+    'pages_manage_posts',
+    'instagram_basic',
+    'instagram_content_publish',
+  ];
+  const connection = {
+    directConnection: async (workspace, id) => ({
+      ...(await channels.getIntegrationById(workspace, id)),
+      scopes: JSON.stringify(scopes),
+    }),
+  };
+  provider.directAccess = {
+    renewal: 'reconnect',
+    inspect: async () => ({
+      scopes,
+      active: true,
+      canCreate: true,
+      expiresAt: Date.now() + 600000,
+      consentUntil: Date.now() + 600000,
+      ...proof,
+    }),
+  };
+  const providers = { getSocialIntegration: () => provider };
+  const access = new DirectAccess(connection, providers, null);
+  const repo = new DirectRepository(db);
+  const delivery = new DirectDelivery(repo, access, claims, new DirectAttempt(claims, repo));
+  const posts = new PostsService(
+    delivery,
+    repository,
+    providers,
+    channels,
+    null,
+    null,
+    null,
+    temporal,
+    null,
+    null,
+    organizations
+  );
+  return {
+    api: new PublicIntegrationsController(channels, posts),
+    worker: new PostActivity(posts),
+    starts,
+  };
+}
+
+test('Page Reel from schedule through pending activities, lost finish and verified readback', async () => {
+  const f = await approved();
+  const cut = Buffer.concat([bytes, Buffer.from([0, 0, 0, 9, 102, 114, 101, 101, 1])]);
+  const { id, grant } = f;
+  Object.assign(grant, {
+    original: sha('Page Reel experiment'),
+    asset: sha(cut),
+    bytes: cut.length,
+    publishAt: Math.ceil(grant.publishAt / 1000) * 1000,
+  });
+  await edit(id, { publishDate: new Date(grant.publishAt) });
+  f.save();
+  replace(f.video, cut);
+  const proof = {
+    native: pin.native,
+    account: 'page',
+    tasks: ['CREATE_CONTENT'],
+    login: 'facebook',
+    grantType: 'page',
+    disclosureSupported: true,
+    quota: { checkedAt: Date.now(), used: 2, limit: 30 },
+  };
+  const calls = { start: 0, transfer: 0, finish: 0 };
+  let mode = 'feed';
+  const link = 'https://www.facebook.com/reel/87001/';
+  const wire = async (url, init) => {
+    const u = new URL(url);
+    const params = init.body;
+    if (u.hostname === 'rupload.facebook.com') {
+      assert.equal(u.pathname, '/video-upload/v27.0/87001');
+      calls.transfer++;
+      const uploaded = [];
+      for await (const chunk of params) uploaded.push(chunk);
+      assert.deepEqual(Buffer.concat(uploaded), cut);
+      return Response.json({ success: true });
+    }
+    assert.equal(u.hostname, 'graph.facebook.com');
+    if (init.method === 'POST') {
+      assert.equal(u.pathname, '/v27.0/90001/video_reels');
+      assert.equal(params.has('file_url'), false);
+      if (params.get('upload_phase') === 'start') {
+        calls.start++;
+        return Response.json({
+          video_id: '87001',
+          upload_url: 'https://rupload.facebook.com/video-upload/v27.0/87001',
+        });
+      }
+      calls.finish++;
+      assert.equal(params.get('video_state'), 'PUBLISHED');
+      assert.equal(params.get('description'), f.row.content);
+      assert.equal(params.get('is_ai_generated'), 'true');
+      throw new Error('accepted, response lost');
+    }
+    if (u.pathname.endsWith('/video_reels'))
+      return Response.json({ data: mode === 'feed' ? [] : [{ id: '87001' }] });
+    assert.equal(u.pathname, '/v27.0/87001');
+    return Response.json({
+      id: '87001',
+      from: { id: mode === 'other' ? '99000' : pin.native },
+      permalink_url: link,
+      is_ai_generated: mode !== 'disclosure',
+      status: {
+        video_status: 'ready',
+        uploading_phase: { status: 'complete' },
+        processing_phase: { status: 'complete' },
+        publishing_phase: calls.finish
+          ? { status: 'complete', publish_status: 'published', publish_time: grant.publishAt / 1000 }
+          : { status: 'not_started' },
+      },
+    });
+  };
+  const provider = new FacebookProvider();
+  const factory = provider.directUpload;
+  provider.directUpload = (ctx) => factory(ctx, wire);
+  const { api, worker, starts } = harness(provider, proof);
+  const schedule = () => api.changePostStatus(org, id, { status: 'schedule' });
+  const clock = Date.now;
+  try {
+    process.env.POSTIZ_DIRECT_DISPATCH = 'v1';
+    for (const change of [
+      { tasks: [] },
+      { disclosureSupported: false },
+      { grantType: 'user' },
+      { quota: { used: 30, limit: 30 } },
+    ]) {
+      const prior = { ...proof };
+      Object.assign(proof, change);
+      await assert.rejects(schedule(), /held/);
+      Object.assign(proof, prior);
+    }
+    assert.equal(starts.length, 0);
+    await schedule();
+    assert.equal(starts.length, 1);
+    assert.equal(starts[0].options.workflowId, `post_${id}`);
+    assert.doesNotMatch(JSON.stringify(starts), /token|PRIVATE|uploads|caption|Authorization/);
+    await assert.rejects(schedule(), /inactive/);
+    Date.now = () => grant.publishAt + 1000;
+    proof.quota.checkedAt = Date.now();
+    const list = await worker.getPostsList(org.id, id);
+    const channel = list[0].integration;
+    const [pending] = await worker.postSocialPending(channel, list);
+    const data = pending.pendingData;
+    assert.deepEqual(data, { directDraft: id });
+    const check = () => worker.checkPostStatus(channel, data);
+    const finalize = () => worker.finalizePost(channel, data);
+    assert.equal((await check()).status, 'ready');
+    await finalize();
+    assert.equal((await check()).status, 'ready');
+    assert.equal((await finalize()).status, 'pending');
+    for (mode of ['feed', 'other', 'disclosure']) {
+      assert.equal((await check()).status, 'pending');
+      assert.equal((await get(id)).releaseId, null);
+    }
+    mode = 'verified';
+    const result = await check();
+    assert.deepEqual(result, { status: 'completed', postId: '87001', releaseURL: link });
+    await worker.updatePost(id, result.postId, result.releaseURL);
+    assert.equal((await get(id)).publishedAt.getTime(), grant.publishAt);
+    assert.deepEqual(calls, { start: 1, transfer: 1, finish: 1 });
+  } finally {
+    Date.now = clock;
+    delete process.env.POSTIZ_DIRECT_DISPATCH;
+  }
 });
 
 test('composer opts in explicitly, retains a held choice and locks saved drafts', async () => {

@@ -408,7 +408,7 @@ export class PostActivity {
     allowPending: boolean
   ) {
     if (directJob(integration, posts)) {
-      return this._postService.direct.dispatch(integration, posts, allowPending);
+      return withHeartbeat(() => this._postService.direct.dispatch(integration, posts, allowPending));
     }
     // The channel still holds the account id of the login step: no page was
     // selected, so the platform would reject the post. Thrown as BadBody so
@@ -542,7 +542,7 @@ export class PostActivity {
   @ActivityMethod()
   async checkPostStatus(integration: Integration, pendingData: any) {
     if (directJob(integration, [pendingData])) {
-      throw new BadBody('direct', '{}', '{}', 'Direct delivery held');
+      return this._postService.direct.progress(integration, pendingData, true);
     }
     integration = await this._integrationService.decryptTokens(integration);
     const getIntegration = this._integrationManager.getSocialIntegration(
@@ -557,7 +557,7 @@ export class PostActivity {
   @ActivityMethod()
   async finalizePost(integration: Integration, pendingData: any) {
     if (directJob(integration, [pendingData])) {
-      throw new BadBody('direct', '{}', '{}', 'Direct delivery held');
+      return withHeartbeat(() => this._postService.direct.progress(integration, pendingData, false));
     }
     integration = await this._integrationService.decryptTokens(integration);
     const getIntegration = this._integrationManager.getSocialIntegration(

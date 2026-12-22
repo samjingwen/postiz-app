@@ -4,7 +4,12 @@ import { CreationMethod, Integration, Post } from '@prisma/client';
 import { Channel, DirectRepository } from './direct.repository';
 import { isDeepStrictEqual } from 'node:util';
 import { draftId, hold } from './direct.approval';
-import { withSnapshot } from './direct.snapshot';
+import { Verified, withSnapshot } from './direct.snapshot';
+import { DirectAttempt } from './direct.attempt';
+import type {
+  PendingCheckResponse,
+  PostResponse,
+} from '@gitroom/nestjs-libraries/integrations/social/social.integrations.interface';
 import { DirectAccess } from '@gitroom/nestjs-libraries/integrations/direct.access';
 import { Booking, DirectClaims } from './direct.claims';
 import { BadBody } from '@gitroom/nestjs-libraries/integrations/social.abstract';
@@ -194,7 +199,8 @@ export class DirectDelivery {
   constructor(
     private readonly repository: DirectRepository,
     private readonly access: DirectAccess,
-    private readonly claims: DirectClaims
+    private readonly claims: DirectClaims,
+    private readonly attempts: DirectAttempt
   ) {}
   private channel(organizationId: string, id: string) {
     requireValid(
@@ -344,6 +350,20 @@ export class DirectDelivery {
     id: string,
     channel?: Integration
   ): Promise<Booking> {
+    return this.withApproval(org, id, channel, async (booking) => booking);
+  }
+
+  private async withApproval<T>(
+    org: string,
+    id: string,
+    channel: Integration | undefined,
+    operation: (
+      booking: Booking,
+      draft: Post,
+      destination: Pin,
+      video: Verified
+    ) => Promise<T>
+  ) {
     requireValid(identifier(org) && draftId.test(id), 'invalid placement');
     const draft = await this.repository.current(org, id);
     requireValid(
@@ -402,29 +422,50 @@ export class DirectDelivery {
             ),
           'draft changed during validation'
         );
-        return {
-          draft: id,
-          original: verified.grant.original,
-          asset: verified.grant.asset,
-          revision: verified.revision,
-          platform: destination.platform,
-          native: destination.native,
-          workspace: org,
-          connection: draft.integrationId,
-          format: destination.format,
-          transport: 'direct',
-        };
+        return operation(
+          {
+            draft: id,
+            original: verified.grant.original,
+            asset: verified.grant.asset,
+            revision: verified.revision,
+            platform: destination.platform,
+            native: destination.native,
+            workspace: org,
+            connection: draft.integrationId,
+            format: destination.format,
+            transport: 'direct',
+          },
+          draft,
+          destination,
+          verified
+        );
       }
     );
   }
 
   async changeStatus(org: string, id: string, status: 'draft' | 'schedule') {
     if (status === 'schedule') {
-      const booking = await this.verify(org, id);
-      const reservation = await this.claims.claim(booking);
-      if (!reservation.created)
-        hold('existing booking; reconcile before scheduling');
-      hold('provider not qualified');
+      return this.withApproval(
+        org,
+        id,
+        undefined,
+        async (booking, draft, pin, video) => {
+          const enabled = process.env.POSTIZ_DIRECT_DISPATCH === 'v1';
+          if (!enabled) hold('provider not qualified');
+          await this.access.operations({
+            pin,
+            video,
+            content: draft.content,
+            claims: this.claims,
+            authorize: async () => hold('draft is not due'),
+          });
+          const reservation = await this.claims.claim(booking);
+          if (!reservation.created)
+            hold('existing booking; reconcile before scheduling');
+          await this.repository.queue(draft, booking.revision);
+          return { id, state: 'QUEUE' as const, platform: booking.platform };
+        }
+      );
     }
     requireValid(status === 'draft', 'invalid transition');
     const result = await this.repository.cancel(org, id);
@@ -435,7 +476,7 @@ export class DirectDelivery {
     channel: Integration,
     posts: Post[],
     pending: boolean
-  ): Promise<never> {
+  ): Promise<PostResponse[]> {
     try {
       const id = posts[0]?.id;
       requireValid(
@@ -445,22 +486,126 @@ export class DirectDelivery {
           (channel as Input).directDraft === id,
         'invalid workflow reference'
       );
-      const booking = await this.verify(channel.organizationId, id, channel);
-      const owner = await this.claims.owner(booking);
-      if (owner.phase !== 'reserved')
-        hold('existing attempt; reconcile before delivery');
+      const result = await this.progress(channel, { directDraft: id }, false);
+      return result.status === 'completed'
+        ? [
+            {
+              id,
+              postId: result.postId,
+              releaseURL: result.releaseURL,
+              status: 'success',
+            },
+          ]
+        : [
+            {
+              id,
+              postId: '',
+              releaseURL: '',
+              status: 'pending',
+              pendingData: result.pendingData,
+            },
+          ];
     } catch (error) {
+      if (error instanceof BadBody) throw error;
       const message =
         error instanceof BadRequestException
           ? error.message
           : 'Direct upload held: invalid draft';
       throw new BadBody('direct', '{}', '{}', message);
     }
-    throw new BadBody(
-      'direct',
-      '{}',
-      '{}',
-      'Direct upload held: provider not qualified'
-    );
+  }
+  async progress(
+    channel: Integration,
+    data: Input,
+    readsOnly: boolean
+  ): Promise<PendingCheckResponse> {
+    try {
+      const id = data?.directDraft;
+      if (!draftId.test(id) || (channel as Input)?.directDraft !== id)
+        hold('invalid workflow reference');
+      return await this.withApproval(
+        channel.organizationId,
+        id,
+        channel,
+        async (booking, draft, pin, video) => {
+          const owner = await this.claims.owner(booking);
+          if (process.env.POSTIZ_DIRECT_DISPATCH !== 'v1')
+            hold('provider not qualified');
+          if (
+            ['starting', 'uncertain', 'held', 'cancelled'].includes(owner.phase)
+          )
+            hold('check the existing placement');
+          const ops = await this.access.operations({
+            pin,
+            video,
+            content: draft.content,
+            claims: this.claims,
+            authorize: async () => {
+              if (
+                process.env.POSTIZ_DIRECT_DISPATCH !== 'v1' ||
+                !isDeepStrictEqual(
+                  await this.verify(channel.organizationId, id, channel),
+                  booking
+                )
+              ) {
+                hold('approval changed before operation');
+              }
+            },
+          });
+          const g = video.grant;
+          const result = await this.attempts
+            .calendarStep(
+              booking,
+              {
+                bytes: g.bytes,
+                from: g.publishAt,
+                until: g.windowEnd,
+                disclosure: g.settings.made_with_ai as boolean,
+              },
+              ops,
+              readsOnly
+            )
+            .catch(async () => {
+              const after = await this.claims.owner(booking);
+              if (
+                [
+                  'transferring',
+                  'processing',
+                  'publishing',
+                  'confirming',
+                  'confirmed',
+                ].includes(after.phase)
+              ) {
+                return {
+                  status: 'pending' as const,
+                  pendingData: { directDraft: id },
+                };
+              }
+              hold('reconciliation required');
+            });
+          if (result.status === 'completed') return result;
+          const current = await this.claims.owner(booking);
+          if (
+            readsOnly &&
+            ['started', 'transferring', 'ready'].includes(current.phase)
+          ) {
+            return {
+              status: 'ready' as const,
+              pendingData: { directDraft: id },
+            };
+          }
+          return result;
+        }
+      );
+    } catch (error) {
+      throw new BadBody(
+        'direct',
+        '{}',
+        '{}',
+        error instanceof BadRequestException
+          ? error.message
+          : 'Direct upload held: check the existing placement'
+      );
+    }
   }
 }

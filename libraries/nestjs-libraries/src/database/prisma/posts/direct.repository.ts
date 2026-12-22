@@ -119,6 +119,35 @@ export class DirectRepository {
     });
   }
 
+  async queue(
+    post: {
+      id: string;
+      organizationId: string;
+      updatedAt: Date;
+      settings: string;
+      publishDate: Date;
+    },
+    revision: string
+  ) {
+    const settings = JSON.parse(post.settings);
+    const result = await this.db.post.updateMany({
+      where: {
+        id: post.id,
+        organizationId: post.organizationId,
+        updatedAt: post.updatedAt,
+        state: 'DRAFT',
+        settings: post.settings,
+        deletedAt: null,
+        publishDate: { gt: new Date() },
+      },
+      data: {
+        state: 'QUEUE',
+        settings: JSON.stringify({ ...settings, direct_revision: revision }),
+      },
+    });
+    if (result.count !== 1) hold('draft changed before scheduling');
+  }
+
   async acknowledge(id: string, releaseId: string, releaseURL: string) {
     const saved = await this.db.post.findFirst({
       where: {

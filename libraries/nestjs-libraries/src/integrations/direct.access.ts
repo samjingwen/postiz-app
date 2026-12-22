@@ -6,6 +6,9 @@ import type { Pin } from '../database/prisma/posts/direct';
 import { hold } from '../database/prisma/posts/direct.approval';
 import { IntegrationManager } from './integration.manager';
 import { RefreshIntegrationService } from './refresh.integration.service';
+import type { Verified } from '../database/prisma/posts/direct.snapshot';
+import type { DirectClaims } from '../database/prisma/posts/direct.claims';
+import type { UploadOperations } from '../database/prisma/posts/direct.attempt';
 
 // Providers own the account-specific readback and must explicitly support renewal.
 // No authorization data is returned to a workflow, API caller or post record.
@@ -22,8 +25,29 @@ export interface AccessCheck {
     scopes: string[];
     expiresAt: number;
     consentUntil: number;
+    tasks?: string[];
+    disclosureSupported?: boolean;
+    quota?: { used: number; limit: number; checkedAt: number };
+    login?: 'facebook' | 'business' | 'standalone';
+    grantType?: 'page' | 'user' | 'system';
+    linkedPage?: string;
+    businessManaged?: boolean;
+    unusedFootage?: boolean;
+    companionApproved?: boolean;
   }>;
 }
+
+export type UploadContext = {
+  pin: Pin;
+  video: Verified;
+  content: string;
+  claims: DirectClaims;
+  authorize: () => Promise<void>;
+};
+export type ProviderContext = UploadContext & {
+  token: string;
+  proof: Awaited<ReturnType<AccessCheck['inspect']>>;
+};
 
 const permissions = {
   facebook: ['pages_show_list', 'pages_read_engagement', 'pages_manage_posts'],
@@ -83,7 +107,7 @@ export class DirectAccess {
     return row;
   }
 
-  async verify(pin: Pin): Promise<void> {
+  private async validated(pin: Pin) {
     const provider = this.providers.getSocialIntegration(pin.platform);
     const check = provider?.directAccess;
     if (!check) hold('provider not qualified');
@@ -138,5 +162,36 @@ export class DirectAccess {
     ) {
       hold('connection changed during verification');
     }
+    return { token: current.token, proof, provider };
+  }
+
+  async verify(pin: Pin): Promise<void> {
+    await this.validated(pin);
+  }
+
+  async operations(context: UploadContext): Promise<UploadOperations> {
+    const { token, proof, provider } = await this.validated(context.pin);
+    if (!provider.directUpload) hold('provider not qualified');
+    return provider.directUpload({
+      ...context,
+      token,
+      proof,
+      authorize: async () => {
+        await context.authorize();
+        const current = await this.validated(context.pin);
+        if (
+          current.token !== token ||
+          Date.now() >= proof.expiresAt ||
+          Date.now() >= proof.consentUntil
+        )
+          hold('channel authorization changed');
+        // Re-evaluate format-specific tasks and quota after any wait.
+        current.provider.directUpload({
+          ...context,
+          token,
+          proof: current.proof,
+        });
+      },
+    });
   }
 }

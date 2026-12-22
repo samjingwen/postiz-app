@@ -1,0 +1,159 @@
+// AGPL-3.0-only. Local Postiz change, 2026-12-22.
+import type { ProviderContext } from '../direct.access';
+import { MetaTransport, uploadSession } from './meta.direct.transport';
+import { hold } from '../../database/prisma/posts/direct.approval';
+import type { UploadOperations } from '../../database/prisma/posts/direct.attempt';
+
+export function pageVideo(
+  context: ProviderContext,
+  wire?: typeof import('undici').fetch
+): UploadOperations {
+  const { pin, proof, video, content, token, authorize } = context;
+  const { grant } = video;
+  if (
+    pin.platform !== 'facebook' ||
+    pin.account !== 'page' ||
+    pin.format !== 'reel' ||
+    proof.native !== pin.native ||
+    proof.account !== 'page' ||
+    proof.grantType !== 'page' ||
+    !['facebook', 'business'].includes(proof.login) ||
+    !proof.tasks?.includes('CREATE_CONTENT')
+  )
+    hold('Page or content creation access unverified');
+  if (
+    proof.disclosureSupported !== true ||
+    typeof grant.settings.made_with_ai !== 'boolean'
+  )
+    hold('native disclosure unavailable');
+  if (grant.durationMs < 3000 || grant.durationMs > 90000)
+    hold('unsupported Page Reel duration');
+  const http = new MetaTransport(pin, context.claims, wire);
+  const edge = 'video_reels';
+  const capacity = proof.quota;
+  if (!capacity || capacity.used >= Math.min(30, capacity.limit))
+    hold('Page quota unavailable');
+  return {
+    authorize,
+    async start() {
+      const result = await http.write(
+        token,
+        edge,
+        { upload_phase: 'start' },
+        grant.windowEnd,
+        capacity
+      );
+      return uploadSession(
+        'facebook',
+        result.video_id as string,
+        result.upload_url
+      );
+    },
+    async transfer(session, offset) {
+      await http.transfer(
+        token,
+        session,
+        grant.bytes,
+        offset,
+        video.read(offset),
+        grant.windowEnd,
+        capacity
+      );
+    },
+    async status(session) {
+      const response = await http.read(token, session.id, '', 'id,status');
+      const s = response.status as Record<string, any>;
+      const upload = s?.uploading_phase;
+      if (
+        response.id !== session.id ||
+        !upload ||
+        s.publishing_phase?.status !== 'not_started' ||
+        [upload, s.processing_phase, s.publishing_phase].some(
+          (p) => p?.error || p?.errors?.length || p?.status === 'error'
+        )
+      )
+        hold('invalid Page video status');
+      if (upload.status === 'in_progress') {
+        // Meta spells this Page field with one r.
+        return {
+          status: 'missing',
+          session: session.id,
+          offset: upload.bytes_transfered,
+        };
+      }
+      if (upload.status !== 'complete') hold('Page transfer unconfirmed');
+      if (
+        s.processing_phase?.status === 'complete' &&
+        ['ready', 'upload_complete'].includes(s.video_status)
+      )
+        return { status: 'ready', session: session.id };
+      return { status: 'processing', session: session.id };
+    },
+    async publish(session) {
+      const result = await http.write(
+        token,
+        edge,
+        {
+          upload_phase: 'finish',
+          video_id: session.id,
+          video_state: 'PUBLISHED',
+          description: content,
+          is_ai_generated: String(grant.settings.made_with_ai),
+        },
+        grant.windowEnd,
+        capacity
+      );
+      if (result.success !== true) hold('Page publication unconfirmed');
+      return null;
+    },
+    async readback(session) {
+      const video = await http.read(
+        token,
+        session.id,
+        '',
+        'id,from,status,permalink_url,is_ai_generated'
+      );
+      const status = video.status as Record<string, any>;
+      const phase = status?.publishing_phase;
+      const creator = video.from as { id: string };
+      if (
+        video.id !== session.id ||
+        creator?.id !== pin.native ||
+        status?.video_status !== 'ready' ||
+        phase?.publish_status !== 'published' ||
+        !['complete', 'completed'].includes(phase.status) ||
+        phase.error ||
+        phase.errors?.length ||
+        !Number.isSafeInteger(phase.publish_time) ||
+        typeof video.is_ai_generated !== 'boolean' ||
+        typeof video.permalink_url !== 'string'
+      )
+        return null;
+      // The publishing guide and edge reference disagree on Page Reel listing
+      // support. No membership evidence means no credit, including on replay.
+      const list = await http.read(token, pin.native, edge, 'id');
+      if (
+        !Array.isArray(list.data) ||
+        !list.data.some((item) => item?.id === session.id)
+      )
+        return null;
+      return {
+        session: session.id,
+        release: session.id,
+        native: creator.id,
+        format: 'reel',
+        public: true,
+        disclosure: video.is_ai_generated,
+        publishedAt: new Date(phase.publish_time * 1000),
+        permalink: video.permalink_url,
+      };
+    },
+    validPermalink(receipt) {
+      return (
+        /^https:\/\/www\.facebook\.com\/reel\/([0-9]+)\/?$/.exec(
+          receipt.permalink
+        )?.[1] === receipt.release
+      );
+    },
+  };
+}

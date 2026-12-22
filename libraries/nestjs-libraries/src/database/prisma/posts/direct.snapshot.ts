@@ -106,7 +106,7 @@ function matchMedia(g: Grant, media: Stored, path: string) {
     hold('workspace attachment does not match the approved video');
 }
 
-type Verified = {
+export type Verified = {
   grant: Grant;
   revision: string;
   read: (offset?: number) => AsyncGenerator<Buffer>;

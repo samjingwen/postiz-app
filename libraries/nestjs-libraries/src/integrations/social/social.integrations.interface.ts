@@ -1,6 +1,7 @@
 // Modified 2026-12-22: optional direct delivery capability (AGPL-3.0-only).
 import { Integration } from '@prisma/client';
-import type { AccessCheck } from '../direct.access';
+import type { AccessCheck, ProviderContext } from '../direct.access';
+import type { UploadOperations } from '../../database/prisma/posts/direct.attempt';
 
 export interface ClientInformation {
   client_id: string;
@@ -9,6 +10,7 @@ export interface ClientInformation {
 }
 export interface IAuthenticator {
   directAccess?: AccessCheck;
+  directUpload?(context: ProviderContext): UploadOperations;
   authenticate(
     params: {
       code: string;

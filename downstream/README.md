@@ -8,7 +8,9 @@ Enrollment defaults to off.
 The server checks the selected workspace, connection, native account, brand, account type and format against an operator-managed allowlist.
 The server assigns a reserved draft ID so removing the setting cannot select the hosted provider on replay.
 The scheduling and dispatch checks require an independent approval, the original destination, exact content and a private MP4 snapshot.
-Direct scheduling and provider writes remain blocked pending provider qualification.
+The opt-in code exercises `postWorkflowV113` scheduling and worker activity methods with synthetic eligibility evidence.
+The shipping providers have no live eligibility inspector for this path and cannot dispatch direct jobs.
+An environment switch alone cannot qualify an account.
 Existing jobs keep their original delivery method.
 
 ## Public repository boundaries

@@ -1,3 +1,5 @@
+// Modified 2026-12-22: isolated, explicitly enrolled Page videos (AGPL-3.0-only).
+import { pageVideo } from './facebook.direct';
 import {
   AnalyticsBreakdown,
   AnalyticsData,
@@ -68,6 +70,7 @@ const AI_VIDEO_WAIT = 7 * 60 * 1000;
   ].join(' ')
 )
 export class FacebookProvider extends SocialAbstract implements SocialProvider {
+  directUpload = pageVideo;
   identifier = 'facebook';
   name = 'Facebook Page';
   isBetweenSteps = true;

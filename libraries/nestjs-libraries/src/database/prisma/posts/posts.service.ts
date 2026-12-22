@@ -1540,7 +1540,29 @@ export class PostsService {
     status: 'draft' | 'schedule'
   ) {
     if (reserved(id)) {
-      return this.direct.changeStatus(orgId, id, status);
+      const result = await this.direct.changeStatus(orgId, id, status);
+      if (result.state === 'QUEUE') {
+        try {
+          const client = this._temporalService.client.getRawClient();
+          if (!client) throw new Error();
+          await client.workflow.start('postWorkflowV113', {
+            workflowId: `post_${id}`,
+            taskQueue: 'main',
+            workflowIdConflictPolicy: 'FAIL',
+            workflowIdReusePolicy: 'REJECT_DUPLICATE',
+            args: [{ postId: id, organizationId: orgId, taskQueue: result.platform }],
+            typedSearchAttributes: new TypedSearchAttributes([
+              { key: postIdSearchParam, value: id },
+              { key: organizationId, value: orgId },
+            ]),
+          });
+        } catch {
+          throw new BadRequestException(
+            'Direct schedule unconfirmed. Reconcile the existing Postiz entry.'
+          );
+        }
+      }
+      return { id, state: result.state };
     }
     const getPostById = await this._postRepository.getPostById(id, orgId);
     if (!getPostById) {
