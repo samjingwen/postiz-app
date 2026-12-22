@@ -35,10 +35,70 @@ ENGINE = (
     "/root/.cache/prisma/master/173f8d54f8d52e692c7e27e72a88314ec7aeff60/"
     "linux-arm64-openssl-3.0.x/schema-engine"
 )
+QUERY = (
+    "--env=PRISMA_QUERY_ENGINE_LIBRARY=/app/node_modules/.prisma/client/"
+    "libquery_engine-linux-arm64-openssl-3.0.x.so.node"
+)
+PRISMA = [
+    f"--env=PRISMA_SCHEMA_ENGINE_BINARY={ENGINE}",
+    QUERY,
+    "--env=HOME=/tmp",
+    "--env=CHECKPOINT_DISABLE=1",
+    "--env=PRISMA_GENERATE_SKIP_AUTOINSTALL=1",
+]
+SCHEMA = "libraries/nestjs-libraries/src/database/prisma/schema.prisma"
 
 
 def git(*args: str) -> bytes:
     return subprocess.check_output(["git", *args], cwd=ROOT, timeout=30)
+
+
+def unpack(data: bytes, fixture: Path) -> None:
+    with tarfile.open(fileobj=io.BytesIO(data)) as archive:
+        for member in archive:
+            if member.isdir():
+                continue
+            path = Path(member.name)
+            if not member.isfile() or path.is_absolute() or ".." in path.parts:
+                raise ValueError("Unexpected source path or symlink")
+            if path.suffix in {".ts", ".tsx", ".cjs", ".js", ".json", ".prisma", ".css", ".scss"}:
+                dst = fixture / path
+                dst.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
+                with dst.open("xb") as target:
+                    target.write(archive.extractfile(member).read())
+
+
+def generate_client(fixture: Path) -> None:
+    # A newer candidate may introduce columns the pinned image doesn't know.
+    # Only execute the pinned generator, never a generator selected by the candidate.
+    schema = (fixture / SCHEMA).read_text()
+    base = git("show", f"{BASE}:{SCHEMA}").decode()
+    header = base.split("model Organization {", 1)[0]
+    if not schema.startswith(header) or schema.count("generator ") != 1:
+        raise ValueError("Review the Prisma generator before updating the test image")
+    schema = schema.replace("generator client {", 'generator client {\n  output = "/tmp/client"', 1)
+    data = subprocess.check_output(
+        [
+            *RUN,
+            "-i",
+            "--network=none",
+            "--memory=768m",
+            "--tmpfs=/tmp:noexec,nosuid,nodev,size=64m",
+            *PRISMA,
+            "--entrypoint=bash",
+            IMAGE,
+            "-ec",
+            """
+            cat > /tmp/schema.prisma
+            ln -s /app/node_modules /tmp/node_modules
+            node node_modules/prisma/build/index.js generate --schema=/tmp/schema.prisma >&2
+            tar -C /tmp --exclude='*.node' -cf - client
+            """,
+        ],
+        input=schema.encode(),
+        timeout=30,
+    )
+    unpack(data, fixture)
 
 
 def prepare(tree: str, fixture: Path) -> None:
@@ -62,17 +122,8 @@ def prepare(tree: str, fixture: Path) -> None:
     if not any(p.endswith("/posts/direct.ts") for p in files):
         raise ValueError("Expected a downstream source tree")
     data = git("archive", "--format=tar", target, "--", *sources, "downstream/direct.test.cjs")
-    with tarfile.open(fileobj=io.BytesIO(data)) as archive:
-        for member in archive:
-            if member.isdir():
-                continue
-            path = Path(member.name)
-            if not member.isfile() or path.is_absolute() or ".." in path.parts:
-                raise ValueError("Unexpected source path or symlink")
-            if path.suffix in {".ts", ".tsx", ".cjs", ".json", ".prisma", ".css", ".scss"}:
-                dst = fixture / path
-                dst.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
-                dst.write_bytes(archive.extractfile(member).read())
+    unpack(data, fixture)
+    generate_client(fixture)
     (fixture / "changed.json").write_text(json.dumps(files))
     fixture.chmod(0o755)
     for entry in fixture.rglob("*"):
@@ -93,6 +144,7 @@ def main():
         bind = f"type=bind,src={fixture},dst=/fixture,readonly"
         test = [
             "--user=65534:65534",
+            QUERY,
             "--memory=3300m" if args.types else "--memory=2048m",
             "--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=96m",
             "--mount",
@@ -146,13 +198,7 @@ def main():
                         *runner,
                         "--memory=512m",
                         "--tmpfs=/tmp:size=16m",
-                        f"--env=PRISMA_SCHEMA_ENGINE_BINARY={ENGINE}",
-                        (
-                            "--env=PRISMA_QUERY_ENGINE_LIBRARY=/app/node_modules/.prisma/client/"
-                            "libquery_engine-linux-arm64-openssl-3.0.x.so.node"
-                        ),
-                        "--env=HOME=/tmp",
-                        "--env=CHECKPOINT_DISABLE=1",
+                        *PRISMA,
                         "--mount",
                         bind,
                         "--entrypoint=node",
@@ -161,7 +207,7 @@ def main():
                         "db",
                         "push",
                         "--skip-generate",
-                        "--schema=/fixture/libraries/nestjs-libraries/src/database/prisma/schema.prisma",
+                        f"--schema=/fixture/{SCHEMA}",
                     ],
                     check=True,
                     timeout=30,

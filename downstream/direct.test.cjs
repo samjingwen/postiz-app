@@ -14,11 +14,18 @@ const root = '/tmp/release';
 fs.mkdirSync(root);
 fs.symlinkSync('/app/node_modules', `${root}/node_modules`);
 fs.copyFileSync('/app/tsconfig.base.json', `${root}/tsconfig.base.json`);
-for (const dir of ['libraries', 'apps/backend/src', 'apps/frontend/src', 'apps/orchestrator/src']) {
+for (const dir of [
+  'client',
+  'libraries',
+  'apps/backend/src',
+  'apps/frontend/src',
+  'apps/orchestrator/src',
+]) {
   fs.cpSync(`/fixture/${dir}`, `${root}/${dir}`, { recursive: true });
 }
 process.chdir(root);
 const load = createRequire(`${root}/test.cjs`);
+const paths = { ...load('./tsconfig.base.json').compilerOptions.paths, '@prisma/client': ['client'] };
 if (process.argv.includes('--check')) {
   const ts = load('typescript');
   const group = process.argv.at(-1);
@@ -29,6 +36,7 @@ if (process.argv.includes('--check')) {
     {
       compilerOptions: {
         ...load('./tsconfig.base.json').compilerOptions,
+        paths,
         jsx: 'react-jsx',
         types: ['node'],
         module: 'commonjs',
@@ -38,6 +46,7 @@ if (process.argv.includes('--check')) {
         incremental: false,
       },
       files,
+      include: group === 'frontend' ? ['apps/frontend/src/**/*.d.ts'] : [],
     },
     ts.sys,
     root
@@ -60,7 +69,6 @@ if (process.argv.includes('--check')) {
     );
   process.exit(errors.length > 0 ? 1 : 0);
 }
-const paths = load('./tsconfig.base.json').compilerOptions.paths;
 // The upstream alias is for TypeScript declarations only.
 delete paths['@langchain/langgraph/prebuilt'];
 load('ts-node').register({
@@ -76,6 +84,8 @@ const { DirectDelivery } = load(`${lib}/database/prisma/posts/direct`);
 const { DirectRepository } = load(`${lib}/database/prisma/posts/direct.repository`);
 const { PostsService } = load(`${lib}/database/prisma/posts/posts.service`);
 const { PostsRepository } = load(`${lib}/database/prisma/posts/posts.repository`);
+const { OrganizationRepository } = load(`${lib}/database/prisma/organizations/organization.repository`);
+const { OrganizationService } = load(`${lib}/database/prisma/organizations/organization.service`);
 const { PostsController } = load('@gitroom/backend/api/routes/posts.controller');
 const { PublicIntegrationsController } = load(
   '@gitroom/backend/public-api/routes/v1/public.integrations.controller'
@@ -105,7 +115,9 @@ const manager = {
     provider === 'facebook' ? new FacebookProvider() : new InstagramProvider(),
 };
 const repository = new PostsRepository(...Array(6).fill({ model: db }), { decryptFields: (row) => row });
-const service = new PostsService(direct, repository, manager, channels);
+// Newer upstream revisions also inject organization link-preview preferences.
+const organizations = new OrganizationService(new OrganizationRepository({ model: db }));
+const service = new PostsService(direct, repository, manager, channels, ...Array(6), organizations);
 const web = new PostsController(service);
 const api = new PublicIntegrationsController(channels, service);
 const activity = new PostActivity(service);
