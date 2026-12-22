@@ -563,12 +563,13 @@ test('wrong workspace, unsafe storage, symlinks, writes and replacement fail bef
   await reject();
 });
 
-test('stock Meta providers do not silently substitute an unsupported grant or refresh', async () => {
+test('Meta providers do not silently substitute an unsupported grant or refresh', async () => {
   const guard = new DirectAccess(null, manager, null);
   for (const dest of [pin, ig]) {
     const provider = manager.getSocialIntegration(dest.platform);
     assert.equal((await provider.refreshToken('synthetic')).accessToken, '');
-    await assert.rejects(guard.verify(dest), /provider not qualified/);
+    assert.equal(provider.directAccess.renewal, 'reconnect');
+    await assert.rejects(guard.verify(dest), /encrypted connection unavailable/);
   }
 });
 
@@ -1241,6 +1242,7 @@ function harness(provider, proof) {
   const connection = {
     directConnection: async (workspace, id) => ({
       ...(await channels.getIntegrationById(workspace, id)),
+      ...(id === 'ig' ? { token: 'fixture-page___fixture-user' } : {}),
       scopes: JSON.stringify(scopes),
     }),
   };
@@ -1338,14 +1340,18 @@ test('Page Reel from schedule through pending activities, lost finish and verifi
     return Response.json({
       id: '87001',
       from: { id: mode === 'other' ? '99000' : pin.native },
-      permalink_url: link,
+      permalink_url: '/reel/87001/',
       is_ai_generated: mode !== 'disclosure',
       status: {
         video_status: 'ready',
         uploading_phase: { status: 'complete' },
         processing_phase: { status: 'complete' },
         publishing_phase: calls.finish
-          ? { status: 'complete', publish_status: 'published', publish_time: grant.publishAt / 1000 }
+          ? {
+              status: 'complete',
+              publish_status: 'published',
+              publish_time: new Date(grant.publishAt).toISOString().replace('Z', '+0000'),
+            }
           : { status: 'not_started' },
       },
     });
@@ -1768,6 +1774,162 @@ for (const format of ['reel', 'story']) {
     }
   });
 }
+
+test('Page readback recognizes provider relative paths and zoned timestamps only', () => {
+  const { reelPermalink, publishedTime } = load(`${lib}/integrations/social/meta.direct.inspect`);
+  assert.equal(reelPermalink('/reel/987/', '987'), 'https://www.facebook.com/reel/987/');
+  assert.equal(
+    reelPermalink('https://www.facebook.com/reel/987', '987'),
+    'https://www.facebook.com/reel/987'
+  );
+  for (const link of [
+    null,
+    '',
+    '/reel/123/',
+    '/reel/987/?a',
+    '/reel/987/\\n',
+    '//example.invalid/reel/987/',
+    '/videos/987/',
+  ]) {
+    assert.equal(reelPermalink(link, '987'), null);
+  }
+  const expected = '2030-01-01T00:00:00.000Z';
+  for (const time of [
+    Date.parse(expected) / 1000,
+    expected,
+    '2030-01-01T08:00:00+0800',
+    '2030-01-01T08:00:00+08:00',
+  ]) {
+    assert.equal(publishedTime(time).toISOString(), expected);
+  }
+  for (const time of [
+    null,
+    0,
+    -1,
+    Date.parse(expected),
+    '2030-01-01T08:00:00',
+    '2030-02-30T00:00:00Z',
+    'invalid',
+  ]) {
+    assert.equal(publishedTime(time), null);
+  }
+});
+
+test('Graph inspection is read-only, pins both identities and exposes no authorization in diagnostics', async () => {
+  const { inspectMeta, pageCredential } = load(`${lib}/integrations/social/meta.direct.inspect`);
+  const scopes = [
+    'pages_show_list',
+    'pages_read_engagement',
+    'pages_manage_posts',
+    'instagram_basic',
+    'instagram_content_publish',
+  ];
+  const login = {
+    rootInternalId: '70000',
+    refreshToken: 'fixture-user',
+    tokenExpiration: new Date(Date.now() + 600000),
+  };
+  let wrong = '',
+    calls = [];
+  const wire = async (input, init) => {
+    const url = new URL(input);
+    assert.equal(init.method, 'GET');
+    assert.equal(init.redirect, 'error');
+    assert.equal(url.origin, 'https://graph.facebook.com');
+    assert.equal(url.searchParams.has('access_token'), false);
+    assert.ok(!init.headers.Authorization.includes('___'));
+    const path = url.pathname.slice('/v27.0/'.length);
+    calls.push(path);
+    if (path === 'debug_token') {
+      const user = url.searchParams.get('input_token') === 'fixture-user';
+      return Response.json({
+        data: {
+          app_id: wrong === 'app' ? '1' : '60000',
+          user_id: '70000',
+          is_valid: true,
+          type: user ? 'USER' : 'PAGE',
+          scopes,
+          expires_at: 0,
+          data_access_expires_at: wrong === 'expired' ? 1 : 0,
+        },
+      });
+    }
+    if (path === 'me')
+      return Response.json({
+        id: wrong === 'page' ? '3' : pin.native,
+        instagram_business_account: { id: ig.native },
+      });
+    if (path === 'me/accounts')
+      return Response.json({
+        data: [{ id: pin.native, tasks: wrong === 'task' ? [] : ['CREATE_CONTENT'] }],
+      });
+    if (path.endsWith('/video_reels')) return Response.json({ data: [{ id: '987' }] });
+    if (path.endsWith('/published_posts'))
+      return Response.json({
+        data: [],
+        ...(wrong === 'incomplete' ? { paging: { next: 'https://example.invalid' } } : {}),
+      });
+    if (path === '987')
+      return Response.json({
+        id: '987',
+        from: { id: pin.native },
+        status: {
+          video_status: 'ready',
+          publishing_phase: {
+            status: 'completed',
+            publish_status: 'published',
+            publish_time: Math.floor(Date.now() / 1000),
+          },
+        },
+        permalink_url: 'https://www.facebook.com/reel/987/',
+        is_ai_generated: true,
+      });
+    if (path === ig.native) return Response.json({ id: ig.native, account_type: 'BUSINESS' });
+    if (path.endsWith('/content_publishing_limit'))
+      return Response.json({ data: [{ config: { quota_total: 100 }, quota_usage: 5 }] });
+    if (path.endsWith('/media')) return Response.json({ data: [] });
+    throw new Error('unexpected read');
+  };
+  process.env.FACEBOOK_APP_ID = '60000';
+  process.env.FACEBOOK_APP_SECRET = 'fixture-only';
+  try {
+    const inspect = () => inspectMeta('fixture-page', pin, login, wire);
+    const valid = await inspect();
+    assert.equal(valid.proof.disclosureSupported, true);
+    assert.equal(valid.flags.current, true);
+    assert.equal(valid.flags.scopes, true);
+    assert.equal(valid.proof.quota.used, 0);
+    assert.doesNotMatch(JSON.stringify(valid), /fixture-|Authorization|https:/);
+    for (wrong of ['app', 'page']) {
+      calls = [];
+      assert.equal((await inspect()).proof, null);
+      assert.equal(calls.includes('me/accounts'), false);
+    }
+    wrong = 'task';
+    assert.equal((await inspect()).flags.canCreate, false);
+    wrong = 'expired';
+    assert.equal((await inspect()).flags.current, false);
+    wrong = 'incomplete';
+    assert.equal((await inspect()).flags.capacityKnown, false);
+    wrong = '';
+    const linked = await inspectMeta('fixture-page___fixture-user', ig, login, wire);
+    assert.equal(linked.flags.professional, true);
+    assert.equal(linked.flags.used, 5);
+    assert.equal(linked.flags.businessLoginVerified, false);
+    assert.equal(linked.proof, null);
+    assert.equal(pageCredential('instagram', 'fixture-page___fixture-user'), 'fixture-page');
+    assert.throws(() => pageCredential('instagram', 'standalone'));
+    assert.throws(() => pageCredential('facebook', 'fixture-page___fixture-user'));
+    const rejected = await inspectMeta('fixture-page', pin, login, async () =>
+      Response.json({ error: { code: 100, message: 'fixture-sensitive' } }, { status: 400 })
+    );
+    assert.deepEqual(rejected.codes, { pageGrant: 100 });
+    assert.doesNotMatch(JSON.stringify(rejected), /fixture-/);
+  } finally {
+    delete process.env.FACEBOOK_APP_ID;
+    delete process.env.FACEBOOK_APP_SECRET;
+  }
+});
 
 test('composer opts in explicitly, retains a held choice and locks saved drafts', async () => {
   const { JSDOM } = load('jsdom');

@@ -9,8 +9,12 @@ The server checks the selected workspace, connection, native account, brand, acc
 The server assigns a reserved draft ID so removing the setting cannot select the hosted provider on replay.
 The scheduling and dispatch checks require an independent approval, the original destination, exact content and a private MP4 snapshot.
 The opt-in code exercises `postWorkflowV113` scheduling and worker activity methods with synthetic eligibility evidence.
-The shipping providers have no live eligibility inspector for this path and cannot dispatch direct jobs.
+The [read-only inspector](../libraries/nestjs-libraries/src/integrations/social/meta.direct.inspect.ts) checks the Postiz connection against the Graph API before attempting a transfer.
 An environment switch alone cannot qualify an account.
+An unverified login, missing creation rights or unavailable native disclosure evidence holds the placement.
+The existing linked Instagram connection does not prove the Facebook Login for Business configuration or compatibility of its upload grant.
+Instagram stays on hold until both can be established.
+Facebook Story authorization also requires independently verified unused footage.
 Existing jobs keep their original delivery method.
 
 ## Public repository boundaries
@@ -37,6 +41,10 @@ The snapshot must be reviewed for container, codec, caption timing, duration and
 The worker checks the owner, media key, MP4 header, length, SHA-256, approval and time limits using the same open file it reads.
 Removing the mounted grant blocks later authorizations.
 The worker does not accept grants, media paths or override credentials from a client.
+Inspection uses only fixed Graph API reads with verified HTTPS, bounded responses and redirects disabled.
+Do not log request URLs, Graph error messages or authorization headers.
+Only the Page portion of a supported linked credential may be used for a Page upload.
+Never retry an action with a different credential.
 
 ## Ownership and upgrades
 

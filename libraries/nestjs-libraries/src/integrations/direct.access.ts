@@ -9,6 +9,8 @@ import { RefreshIntegrationService } from './refresh.integration.service';
 import type { Verified } from '../database/prisma/posts/direct.snapshot';
 import type { DirectClaims } from '../database/prisma/posts/direct.claims';
 import type { UploadOperations } from '../database/prisma/posts/direct.attempt';
+import type { Login } from './social/meta.direct.inspect';
+import { pageCredential } from './social/meta.direct.inspect';
 
 // Providers own the account-specific readback and must explicitly support renewal.
 // No authorization data is returned to a workflow, API caller or post record.
@@ -16,7 +18,8 @@ export interface AccessCheck {
   renewal: 'postiz' | 'reconnect';
   inspect(
     token: string,
-    destination: Pin
+    destination: Pin,
+    login: Login
   ): Promise<{
     native: string;
     account: Pin['account'];
@@ -133,7 +136,11 @@ export class DirectAccess {
     }
     let proof: Awaited<ReturnType<AccessCheck['inspect']>>;
     try {
-      proof = await check.inspect(row.token, pin);
+      proof = await check.inspect(row.token, pin, {
+        rootInternalId: row.rootInternalId,
+        refreshToken: row.refreshToken,
+        tokenExpiration: row.tokenExpiration,
+      });
     } catch {
       // Errors from an SDK may contain full request headers or URLs.
       hold('could not verify this channel');
@@ -175,9 +182,10 @@ export class DirectAccess {
   async operations(context: UploadContext): Promise<UploadOperations> {
     const { token, proof, provider } = await this.validated(context.pin);
     if (!provider.directUpload) hold('provider not qualified');
+    const selected = pageCredential(context.pin.platform, token);
     return provider.directUpload({
       ...context,
-      token,
+      token: selected,
       proof,
       authorize: async () => {
         await context.authorize();
@@ -191,7 +199,7 @@ export class DirectAccess {
         // Re-evaluate format-specific tasks and quota after any wait.
         current.provider.directUpload({
           ...context,
-          token,
+          token: selected,
           proof: current.proof,
         });
       },

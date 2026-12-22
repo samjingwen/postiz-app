@@ -1,5 +1,6 @@
 // Modified 2026-12-22: opt-in resumable professional video (AGPL-3.0-only).
 import { instagramVideo } from './instagram.direct';
+import { metaDirectAccess } from './meta.direct.inspect';
 import {
   AnalyticsData,
   AuthTokenDetails,
@@ -47,6 +48,7 @@ export class InstagramProvider
 {
   identifier = 'instagram';
   directUpload = instagramVideo;
+  directAccess = metaDirectAccess;
   name = 'Instagram\n(Facebook Business)';
   // one Instagram webhook callback per Meta app, for both logins
   automationWebhookGroup = 'instagram';

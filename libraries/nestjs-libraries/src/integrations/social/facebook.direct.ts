@@ -1,6 +1,7 @@
 // AGPL-3.0-only. Local Postiz change, 2026-12-22.
 import type { ProviderContext } from '../direct.access';
 import { MetaTransport, uploadSession } from './meta.direct.transport';
+import { publishedTime, reelPermalink } from './meta.direct.inspect';
 import { hold } from '../../database/prisma/posts/direct.approval';
 import type { UploadOperations } from '../../database/prisma/posts/direct.attempt';
 
@@ -132,6 +133,7 @@ export function pageVideo(
       );
       const status = video.status as Record<string, any>;
       const phase = status?.publishing_phase;
+      const publishedAt = publishedTime(phase?.publish_time);
       const creator = video.from as { id: string };
       if (
         video.id !== session.id ||
@@ -141,7 +143,7 @@ export function pageVideo(
         !['complete', 'completed'].includes(phase.status) ||
         phase.error ||
         phase.errors?.length ||
-        !Number.isSafeInteger(phase.publish_time) ||
+        !publishedAt ||
         typeof video.is_ai_generated !== 'boolean'
       )
         return null;
@@ -172,11 +174,12 @@ export function pageVideo(
           format: 'story',
           public: true,
           disclosure: video.is_ai_generated,
-          publishedAt: new Date(phase.publish_time * 1000),
+          publishedAt,
           permalink: match.url,
         };
       }
-      if (typeof video.permalink_url !== 'string') return null;
+      const permalink = reelPermalink(video.permalink_url, session.id);
+      if (!permalink) return null;
       // The publishing guide and edge reference disagree on Page Reel listing
       // support. No membership evidence means no credit, including on replay.
       const list = await http.read(token, pin.native, edge, 'id');
@@ -192,8 +195,8 @@ export function pageVideo(
         format: 'reel',
         public: true,
         disclosure: video.is_ai_generated,
-        publishedAt: new Date(phase.publish_time * 1000),
-        permalink: video.permalink_url,
+        publishedAt,
+        permalink,
       };
     },
     validPermalink(receipt) {
