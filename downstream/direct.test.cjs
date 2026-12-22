@@ -1071,6 +1071,37 @@ test('reconciliation annotates the same calendar entry and repairs its receipt w
   await assert.rejects(api.changePostStatus(org, id, { status: 'schedule' }), /inactive/);
 });
 
+test('one original on two providers keeps independent sessions, publications and receipts', async () => {
+  const primary = await attempt('g-primary');
+  const second = {
+    ...primary.booking,
+    draft: 'second-platform',
+    platform: 'example',
+    connection: 'example',
+  };
+  await claims.enroll(second, [], []);
+  assert.equal((await claims.claim(second)).created, true);
+  const alternate = {
+    ...primary.provider,
+    start: async () => ({ id: '88888', versioned: false }),
+    status: async (session) => ({ session: session.id, status: 'ready' }),
+    readback: async (session) => ({ ...primary.proof, session: session.id }),
+  };
+  const worker = new DirectAttempt(claims);
+  for (const phase of ['started', 'processing', 'ready', 'confirming', 'confirmed']) {
+    assert.equal((await primary.step()).phase, phase);
+    assert.equal((await worker.step(second, primary.limits, alternate)).phase, phase);
+  }
+  const a = await claims.owner(primary.booking),
+    b = await claims.owner(second);
+  assert.equal(a.original, b.original);
+  assert.notEqual(a.session, b.session);
+  assert.equal(a.release, b.release);
+  assert.equal((await primary.step()).phase, 'confirmed');
+  assert.equal((await worker.step(second, primary.limits, alternate)).phase, 'confirmed');
+  assert.equal(primary.calls.finish, 2);
+});
+
 test('transfer pins HTTPS origin, paths, session, size and headers with no redirects', async () => {
   const uri = 'https://rupload.facebook.com/video-upload/v27.0/321';
   const session = uploadSession('facebook', '321', uri);
