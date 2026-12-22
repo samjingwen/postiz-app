@@ -75,10 +75,38 @@ export class DirectRepository {
     });
   }
 
-  current(organizationId: string, integrationId: string, id: string) {
+  current(organizationId: string, id: string) {
     return this.db.post.findFirst({
-      where: { id, organizationId, integrationId, deletedAt: null },
+      where: {
+        id,
+        organizationId,
+        deletedAt: null,
+        parentPostId: null,
+        intervalInDays: null,
+        automationId: null,
+        childrenPost: { none: { deletedAt: null } },
+        releaseId: null,
+        releaseURL: null,
+        publishedAt: null,
+        submittedForOrderId: null,
+        submittedForOrganizationId: null,
+      },
       include: { integration: { select: identity } },
+    });
+  }
+
+  media(organizationId: string, id: string) {
+    return this.db.media.findFirst({
+      where: { id, organizationId, deletedAt: null, status: 'ready' },
+      select: {
+        id: true,
+        organizationId: true,
+        path: true,
+        name: true,
+        fileSize: true,
+        deletedAt: true,
+        status: true,
+      },
     });
   }
 

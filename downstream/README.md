@@ -7,7 +7,8 @@ The composer and API can enroll a new, single-video Meta draft using `settings.d
 Enrollment defaults to off.
 The server checks the selected workspace, connection, native account, brand, account type and format against an operator-managed allowlist.
 The server assigns a reserved draft ID so removing the setting cannot select the hosted provider on replay.
-Direct scheduling and provider writes remain blocked in this version.
+The scheduling and dispatch checks require an independent approval, the original destination, exact content and a private MP4 snapshot.
+Direct scheduling and provider writes remain blocked pending provider qualification.
 Existing jobs keep their original delivery method.
 
 ## Public repository boundaries
@@ -17,6 +18,23 @@ Keep allowlists, account details, credentials, callbacks, approvals, production 
 Never attach a real export to a bug report or a test.
 Use a GitHub noreply address for public commits.
 Inspect `git diff --cached` before pushing.
+
+## Private inputs
+
+Keep `POSTIZ_DIRECT_V1` unset to disable enrollment.
+An operator can configure an array of exact [destination pins](../libraries/nestjs-libraries/src/database/prisma/posts/direct.ts) for an isolated rehearsal.
+`POSTIZ_DIRECT_ORIGINS` lists the comma-separated local origins allowed in stored attachment metadata.
+Pin exact HTTPS origins or loopback HTTP origins only.
+No network fetch uses those URLs.
+
+`POSTIZ_DIRECT_ROOT` points to a dedicated read-only directory mounted in the Linux backend and worker.
+Only the independent approval process can install or remove its contents.
+For each new draft, it installs a directory named after the server-generated draft ID with a read-only `video.mp4` and a read-only `grant.json`.
+The [grant schema](../libraries/nestjs-libraries/src/database/prisma/posts/direct.approval.ts) uses Unix milliseconds and lowercase SHA-256 digests.
+The snapshot must be reviewed for container, codec, caption timing, duration and rights before staging.
+The worker checks the owner, media key, MP4 header, length, SHA-256, approval and time limits using the same open file it reads.
+Removing the mounted grant blocks later authorizations.
+The worker does not accept grants, media paths or override credentials from a client.
 
 ## Updating the fork
 
@@ -61,7 +79,7 @@ Deployment is a separate operation.
 
 ## Offline checks
 
-The test runner requires Python 3.12, Git, Docker and the two locally cached ARM64 image digests in [check.py](check.py).
+The test runner requires Python 3.12, Git, Docker, FFmpeg with libx264 and AAC, and the two locally cached ARM64 image digests in [check.py](check.py).
 It uses the official image for dependencies and a disposable PostgreSQL database isolated on loopback.
 The runner archives the selected Git tree, so working directory edits and local environment files are excluded.
 It refuses a changed package manifest, lockfile or base TypeScript configuration until the pins are reviewed.

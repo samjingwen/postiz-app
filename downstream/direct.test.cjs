@@ -82,6 +82,8 @@ const lib = '@gitroom/nestjs-libraries';
 const { PrismaService } = load(`${lib}/database/prisma/prisma.service`);
 const { DirectDelivery } = load(`${lib}/database/prisma/posts/direct`);
 const { DirectRepository } = load(`${lib}/database/prisma/posts/direct.repository`);
+const { withSnapshot } = load(`${lib}/database/prisma/posts/direct.snapshot`);
+const { sha } = load(`${lib}/database/prisma/posts/direct.approval`);
 const { PostsService } = load(`${lib}/database/prisma/posts/posts.service`);
 const { PostsRepository } = load(`${lib}/database/prisma/posts/posts.repository`);
 const { OrganizationRepository } = load(`${lib}/database/prisma/organizations/organization.repository`);
@@ -143,6 +145,66 @@ const draft = (connection = 'fb') => ({
 });
 const get = (id) => db.post.findUnique({ where: { id } });
 const edit = (id, data) => db.post.update({ where: { id }, data });
+const bytes = fs.readFileSync('/fixture/synthetic.mp4');
+const storageKey = file.path.split('/uploads/')[1];
+const vault = fs.mkdtempSync('/tmp/synthetic-');
+process.env.POSTIZ_DIRECT_ROOT = vault;
+process.env.POSTIZ_DIRECT_ORIGINS = 'http://localhost:4200,https://dashboard.example.invalid';
+function replace(path, value) {
+  if (fs.existsSync(path)) fs.unlinkSync(path);
+  fs.writeFileSync(path, value, { flag: 'wx', mode: 0o400 });
+}
+async function approved() {
+  enable(pin);
+  const b = draft();
+  b.date = new Date(Date.now() + 60000).toISOString();
+  const [{ postId: id }] = await api.createPost(org, b);
+  const row = await get(id);
+  const settings = JSON.parse(row.settings);
+  const grant = {
+    ...pin,
+    draft: id,
+    transport: 'direct-v1',
+    visibility: 'public',
+    original: sha('original'),
+    asset: sha(bytes),
+    subtitles: sha('captions'),
+    media: file.id,
+    storageKey,
+    bytes: bytes.length,
+    durationMs: 4000,
+    copy: sha(row.content),
+    credit: 'Synthetic',
+    settings,
+    rights: sha('rights'),
+    rightsUntil: Date.now() + 300000,
+    publishAt: row.publishDate.getTime(),
+    windowEnd: Date.now() + 180000,
+    approvedAt: Date.now() - 2000,
+    producer: 'creator',
+    approvedBy: 'reviewer',
+    approved: true,
+    review: sha('review'),
+    decision: sha('decision'),
+  };
+  const folder = `${vault}/${id}`;
+  fs.mkdirSync(folder);
+  const path = `${folder}/grant.json`,
+    video = `${folder}/video.mp4`;
+  const save = (change = {}) => replace(path, JSON.stringify({ ...grant, ...change }));
+  save();
+  replace(video, bytes);
+  const stored = await db.media.findUnique({ where: { id: file.id } });
+  const target = {
+    id,
+    destination: pin,
+    media: file.id,
+    settings,
+    content: row.content,
+    publishDate: row.publishDate,
+  };
+  return { id, row, grant, path, video, folder, save, target, stored };
+}
 before(async () => {
   await db.organization.create({ data: { id: org.id, name: 'Synthetic' } });
   for (const p of [pin, ig]) {
@@ -294,6 +356,175 @@ test('legacy draft and pending activities retain the stock paths with an allowli
   worker.postSocialBody = async () => 'legacy';
   assert.equal(await worker.postSocialPending(legacy, [row]), 'legacy');
   assert.deepEqual(await get(postId), row);
+});
+
+test('scheduling requires an independent matching decision; a good grant still needs a qualified provider', async () => {
+  const { id, row, grant, path, save } = await approved();
+  const schedule = () => api.changePostStatus(org, id, { status: 'schedule' });
+  assert.equal(await direct.verify(org.id, id), sha(fs.readFileSync(path)));
+  await assert.rejects(schedule(), /provider not qualified/);
+  for (const change of [
+    { approved: false },
+    { approvedBy: 'Creator' },
+    { platform: 'instagram' },
+    { native: '90002' },
+    { connection: 'ig' },
+    { account: 'personal' },
+    { brand: 'other' },
+    { draft: 'other' },
+    { workspace: 'other' },
+    { media: 'other' },
+    { format: 'story' },
+    { original: '' },
+    { subtitles: 'invalid' },
+    { copy: sha('changed') },
+    { credit: 'wrong' },
+    { settings: { ...grant.settings, made_with_ai: false } },
+    { visibility: 'private' },
+    { approvedAt: grant.publishAt + 1 },
+    { rightsUntil: grant.windowEnd - 1 },
+    { windowEnd: Date.now() - 1 },
+    { publishAt: grant.publishAt + 1 },
+    { transport: 'hosted' },
+  ]) {
+    save(change);
+    await assert.rejects(schedule(), /approval|approved time/);
+  }
+  fs.unlinkSync(path);
+  await assert.rejects(schedule(), /approval/);
+  assert.deepEqual(await get(id), row);
+});
+
+test('a queued job cannot outlive its grant, change cut, switch channel or survive cancellation', async () => {
+  const { id, row, grant, path, save } = await approved();
+  const revision = await direct.verify(org.id, id);
+  const settings = JSON.stringify({ ...grant.settings, direct_revision: revision });
+  await edit(id, { state: 'QUEUE', settings });
+  const list = await activity.getPostsList(org.id, id);
+  const channel = list[0].integration;
+  const dispatch = () => activity.postSocialPending(channel, list);
+  await assert.rejects(dispatch(), /time window/);
+  const clock = Date.now;
+  try {
+    Date.now = () => grant.publishAt;
+    assert.equal(await direct.verify(org.id, id, channel), revision);
+    await assert.rejects(dispatch(), /provider not qualified/);
+    for (const key of ['asset', 'original', 'subtitles', 'rights', 'review', 'decision']) {
+      save({ [key]: sha('different') });
+      await assert.rejects(dispatch(), /changed after scheduling/);
+    }
+    save();
+    await edit(id, { content: 'Changed caption' });
+    await assert.rejects(dispatch(), /approval/);
+    await edit(id, { content: row.content, integrationId: 'ig' });
+    await assert.rejects(dispatch(), /inactive/);
+    await edit(id, { integrationId: 'fb' });
+    Date.now = () => grant.windowEnd;
+    await assert.rejects(dispatch(), /time window/);
+    Date.now = () => grant.publishAt;
+    fs.unlinkSync(path);
+    await assert.rejects(dispatch(), /approval/);
+    save();
+    await api.changePostStatus(org, id, { status: 'draft' });
+    await assert.rejects(dispatch(), /inactive/);
+    await assert.rejects(direct.verify(org.id, id), /unsupported provider settings/);
+    assert.equal((await get(id)).releaseId, null);
+  } finally {
+    Date.now = clock;
+  }
+});
+
+test('verified snapshot supports local URL variants and exact offset reads without URL fetching', async () => {
+  const { target, stored } = await approved();
+  for (const url of [
+    file.path,
+    `/uploads/${storageKey}`,
+    `uploads/${storageKey}`,
+    `https://dashboard.example.invalid/uploads/${storageKey}`,
+  ]) {
+    await withSnapshot(target, { phase: 'schedule' }, stored, url, async ({ read }) => {
+      for (const offset of [0, 73123, bytes.length - 1]) {
+        const chunks = [];
+        for await (const chunk of read(offset)) {
+          assert.ok(chunk.length <= 256 * 1024);
+          chunks.push(chunk);
+        }
+        assert.deepEqual(Buffer.concat(chunks), bytes.subarray(offset));
+      }
+      for (const invalid of [-1, 1.5, bytes.length])
+        await assert.rejects(read(invalid).next(), /invalid range/);
+    });
+  }
+});
+
+test('withdrawal or replacement between reads stops before the next chunk', async () => {
+  for (const action of ['revoke', 'replace']) {
+    const { target, stored, path, video } = await approved();
+    await withSnapshot(target, { phase: 'schedule' }, stored, file.path, async ({ read }) => {
+      const stream = read();
+      const first = await stream.next();
+      assert.ok(first.value.length < bytes.length);
+      assert.deepEqual(first.value, bytes.subarray(0, first.value.length));
+      if (action === 'revoke') fs.unlinkSync(path);
+      else replace(video, bytes);
+      await assert.rejects(stream.next(), /withdrawn|changed/);
+    });
+  }
+});
+
+test('wrong workspace, unsafe storage, symlinks, writes and replacement fail before streaming', async () => {
+  const { target, stored, video, folder, save } = await approved();
+  const reject = (row = stored, url = file.path) =>
+    assert.rejects(
+      withSnapshot(target, { phase: 'schedule' }, row, url, () => assert.fail('must not open')),
+      /held/
+    );
+  for (const change of [
+    { organizationId: 'other' },
+    { id: 'other' },
+    { status: 'processing' },
+    { fileSize: 1 },
+    { name: 'different.mp4' },
+    { path: 'https://example.invalid/uploads/' + storageKey },
+    { deletedAt: new Date() },
+  ]) {
+    await reject({ ...stored, ...change });
+  }
+  for (const url of [
+    file.path + '?copy',
+    file.path.replace('/uploads/', '/uploads/../uploads/'),
+    file.path.replace('localhost', 'remote.example.invalid'),
+    file.path.replace('/uploads/', '/uploads/%2e%2e/'),
+  ]) {
+    await reject(stored, url);
+  }
+  save({ storageKey: '../' + storageKey });
+  await reject();
+  save();
+  fs.chmodSync(video, 0o600);
+  await reject();
+  replace(video, Buffer.alloc(bytes.length));
+  await reject();
+  const modified = Buffer.from(bytes);
+  modified[modified.length - 1] ^= 1;
+  replace(video, modified);
+  await reject();
+  fs.unlinkSync(video);
+  await reject();
+  fs.symlinkSync('/fixture/synthetic.mp4', video);
+  await reject();
+  replace(video, bytes);
+  fs.linkSync(video, folder + '/alias');
+  await reject();
+  fs.unlinkSync(folder + '/alias');
+  await withSnapshot(target, { phase: 'schedule' }, stored, file.path, async ({ read }) => {
+    replace(video, modified);
+    await assert.rejects(read().next(), /changed/);
+  });
+  replace(video, bytes);
+  fs.renameSync(folder, folder + '-moved');
+  fs.symlinkSync(folder + '-moved', folder);
+  await reject();
 });
 
 test('composer opts in explicitly, retains a held choice and locks saved drafts', async () => {

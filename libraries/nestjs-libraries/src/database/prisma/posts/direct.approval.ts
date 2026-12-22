@@ -1,0 +1,117 @@
+// AGPL-3.0-only. Local Postiz change, 2026-12-22.
+import { BadRequestException } from '@nestjs/common';
+import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
+import { z } from 'zod';
+import type { Pin } from './direct';
+
+const id = z.string().regex(/^[A-Za-z0-9_-]{1,128}$/);
+const digest = z.string().regex(/^[0-9a-f]{64}$/);
+const timestamp = z.number().int().positive().safe();
+export const draftId = /^mdv_1_[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
+
+// Only the operator-controlled mount supplies this record. The API cannot
+// supply an approval, its digest or the location from which to read it.
+const grant = z
+  .object({
+    workspace: id,
+    connection: id,
+    native: id,
+    brand: id,
+    platform: z.enum(['facebook', 'instagram']),
+    account: z.enum(['page', 'business', 'creator']),
+    format: z.enum(['reel', 'story']),
+    draft: z.string().regex(draftId),
+    transport: z.literal('direct-v1'),
+    visibility: z.literal('public'),
+    original: digest,
+    asset: digest,
+    subtitles: digest,
+    copy: digest,
+    media: id,
+    storageKey: z.string().regex(/^\d{4}\/\d\d\/\d\d\/[a-f0-9]{32,64}\.mp4$/),
+    bytes: z.number().int().min(32).max(300_000_000),
+    durationMs: timestamp,
+    credit: z.string().max(500),
+    settings: z.record(z.unknown()),
+    rights: digest,
+    rightsUntil: timestamp,
+    publishAt: timestamp,
+    windowEnd: timestamp,
+    approvedAt: timestamp,
+    producer: id,
+    approvedBy: id,
+    approved: z.literal(true),
+    review: digest,
+    decision: digest,
+  })
+  .strict();
+export type Grant = z.infer<typeof grant>;
+export type ReviewTarget = {
+  id: string;
+  destination: Pin;
+  media: string;
+  settings: Record<string, unknown>;
+  content: string;
+  publishDate: Date;
+};
+export type Gate =
+  | { phase: 'schedule' }
+  | { phase: 'dispatch'; revision: string };
+export const sha = (value: string | Buffer) =>
+  createHash('sha256').update(value).digest('hex');
+
+export function hold(reason: string): never {
+  throw new BadRequestException(`Direct upload held: ${reason}`);
+}
+
+export function approval(
+  raw: Buffer,
+  target: ReviewTarget,
+  gate: Gate,
+  now: number
+) {
+  const revision = sha(raw);
+  if (gate.phase === 'dispatch' && revision !== gate.revision) {
+    hold('approval changed after scheduling');
+  }
+  let data: unknown;
+  try {
+    data = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(raw));
+  } catch {
+    hold('unreadable approval');
+  }
+  const parsed = grant.safeParse(data);
+  if (!parsed.success) hold('incomplete approval');
+  const g = parsed.data;
+  const dest = target.destination;
+  if (
+    g.approvedBy.toLowerCase() === g.producer.toLowerCase() ||
+    g.draft !== target.id ||
+    g.workspace !== dest.workspace ||
+    g.connection !== dest.connection ||
+    g.native !== dest.native ||
+    g.platform !== dest.platform ||
+    g.brand !== dest.brand ||
+    g.account !== dest.account ||
+    g.format !== dest.format ||
+    g.media !== target.media ||
+    g.copy !== sha(target.content) ||
+    !target.content.includes(g.credit) ||
+    !isDeepStrictEqual(g.settings, target.settings) ||
+    g.publishAt !== target.publishDate.getTime()
+  )
+    hold('approval does not match the draft');
+  if (
+    g.approvedAt > now ||
+    g.approvedAt > g.publishAt ||
+    g.publishAt >= g.windowEnd ||
+    g.windowEnd > g.rightsUntil ||
+    now >= g.windowEnd ||
+    (gate.phase === 'schedule' ? now >= g.publishAt : now < g.publishAt)
+  )
+    hold('outside the approved time window');
+  if (g.format === 'story' && g.durationMs > 60_000)
+    hold('story exceeds 60 seconds');
+  return { grant: g, revision };
+}

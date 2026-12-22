@@ -2,6 +2,9 @@
 import { BadRequestException, Injectable } from '@nestjs/common';
 import { CreationMethod, Integration, Post } from '@prisma/client';
 import { Channel, DirectRepository } from './direct.repository';
+import { isDeepStrictEqual } from 'node:util';
+import { draftId, hold } from './direct.approval';
+import { withSnapshot } from './direct.snapshot';
 import { BadBody } from '@gitroom/nestjs-libraries/integrations/social.abstract';
 import type { CreatePostDto } from '@gitroom/nestjs-libraries/dtos/posts/create.post.dto';
 
@@ -267,11 +270,75 @@ export class DirectDelivery {
       integration: { ...draft.integration, directDraft: id },
     };
   }
-  async changeStatus(org: string, id: string, status: 'draft' | 'schedule') {
+  async verify(org: string, id: string, channel?: Integration) {
+    requireValid(identifier(org) && draftId.test(id), 'invalid placement');
+    const draft = await this.repository.current(org, id);
     requireValid(
-      status === 'draft',
-      'independent approval required before scheduling'
+      draft &&
+        draft.group === id &&
+        draft.state === (channel ? 'QUEUE' : 'DRAFT') &&
+        draft.integration.organizationId === org &&
+        !draft.error &&
+        (!channel ||
+          (channel.id === draft.integrationId &&
+            channel.providerIdentifier ===
+              draft.integration.providerIdentifier)),
+      'inactive draft'
     );
+    let settings: Input, image: unknown;
+    try {
+      settings = JSON.parse(draft.settings || '{}');
+      image = JSON.parse(draft.image || '[]');
+    } catch {
+      hold('invalid stored draft');
+    }
+    const revision = settings?.direct_revision;
+    if (channel && revision) delete settings.direct_revision;
+    const destination = checkSettings(draft.integration, settings);
+    const media = checkValue({
+      content: draft.content,
+      delay: draft.delay,
+      image,
+    });
+    const stored = await this.repository.media(org, media.id);
+    return withSnapshot(
+      {
+        id,
+        destination,
+        media: media.id,
+        settings,
+        content: draft.content,
+        publishDate: draft.publishDate,
+      },
+      channel ? { phase: 'dispatch', revision } : { phase: 'schedule' },
+      stored,
+      media.path,
+      async (verified) => {
+        // Hashing may take time. Re-read eligibility before allowing a transition.
+        const current = await this.repository.current(org, id);
+        requireValid(
+          isDeepStrictEqual(current, draft) &&
+            isDeepStrictEqual(
+              await this.repository.media(org, media.id),
+              stored
+            ) &&
+            isDeepStrictEqual(
+              checkSettings(current.integration, settings),
+              destination
+            ),
+          'draft changed during validation'
+        );
+        return verified.revision;
+      }
+    );
+  }
+
+  async changeStatus(org: string, id: string, status: 'draft' | 'schedule') {
+    if (status === 'schedule') {
+      await this.verify(org, id);
+      hold('provider not qualified');
+    }
+    requireValid(status === 'draft', 'invalid transition');
     const result = await this.repository.cancel(org, id);
     requireValid(result.count === 1, 'no scheduled draft to cancel');
     return { id, state: 'DRAFT' as const };
@@ -290,37 +357,7 @@ export class DirectDelivery {
           (channel as Input).directDraft === id,
         'invalid workflow reference'
       );
-      requireValid(
-        identifier(channel.organizationId) &&
-          identifier(channel.id) &&
-          id.startsWith('mdv_1_'),
-        'invalid workspace, connection or enrollment version'
-      );
-      const draft = await this.repository.current(
-        channel.organizationId,
-        channel.id,
-        id
-      );
-      requireValid(
-        draft && draft.id === draft.group && draft.state === 'QUEUE',
-        'inactive draft'
-      );
-      requireValid(
-        draft.integration.providerIdentifier === channel.providerIdentifier &&
-          draft.integration.organizationId === draft.organizationId &&
-          !draft.automationId &&
-          !draft.intervalInDays &&
-          !draft.parentPostId &&
-          !draft.releaseId &&
-          !draft.publishedAt,
-        'draft no longer eligible'
-      );
-      checkSettings(draft.integration, JSON.parse(draft.settings || '{}'));
-      checkValue({
-        content: draft.content,
-        delay: draft.delay,
-        image: JSON.parse(draft.image || '[]'),
-      });
+      await this.verify(channel.organizationId, id, channel);
     } catch (error) {
       const message =
         error instanceof BadRequestException
