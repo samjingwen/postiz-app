@@ -832,6 +832,125 @@ test('the API gates both transports and the worker checks the exact reserved rev
   }
 });
 
+test('a reviewed hosted rollout keeps its activation and single companion while direct claims are enabled', async () => {
+  const connection = 'legacy-page';
+  const account = { ...pin, connection, native: '90018' };
+  await db.integration.create({
+    data: {
+      id: connection,
+      internalId: account.native,
+      name: 'Legacy',
+      type: 'social',
+      providerIdentifier: 'facebook',
+      organizationId: org.id,
+      token: 'SYNTHETIC_PRIVATE',
+    },
+  });
+  const body = draft(connection);
+  delete body.posts[0].settings.direct_upload;
+  const [{ postId: id }] = await api.createPost(org, body);
+  const before = await get(id);
+  const hostedBytes = Buffer.concat([bytes, Buffer.from('0000000c66726565686f7374', 'hex')]);
+  const parent = {
+    ...syntheticBooking,
+    native: account.native,
+    connection,
+    draft: id,
+    original: sha('legacy example'),
+    asset: sha(hostedBytes),
+    revision: sha('separate legacy approvals'),
+  };
+  await claims.enroll(account, [id], [{ ...parent, uncertain: false }]);
+  const origin = 'https://relay.example.invalid';
+  const stamp = before.publishDate.getTime();
+  const name = `${Math.floor(stamp / 1000) + 3600}-${'a'.repeat(32)}.mp4`;
+  const media = { id: 'a'.repeat(32), path: `${origin}/v/${name}` };
+  const attach = (m) => service.updatePostAttachments(org.id, id, [m], 'API');
+  const rules = {
+    origin,
+    slots: [{ draft: id, revision: parent.revision, at: stamp, story: true }],
+  };
+  const clock = Date.now;
+  const relay = fs.mkdtempSync('/tmp/relay-');
+  const story = () => ({
+    type: 'now',
+    date: new Date(Date.now()).toISOString(),
+    shortLink: false,
+    tags: [],
+    posts: [
+      {
+        integration: { id: connection },
+        settings: { __type: 'facebook', post_type: 'story', made_with_ai: true },
+        value: [{ content: '', image: [{ ...media, id: 'b'.repeat(32) }] }],
+      },
+    ],
+  });
+  try {
+    Date.now = () => stamp - 3600000;
+    await assert.rejects(attach(media));
+    process.env.POSTIZ_DIRECT_HOSTED = JSON.stringify(rules);
+    process.env.POSTIZ_DIRECT_HOSTED_ROOT = relay;
+    replace(`${relay}/${name}`, Buffer.from('wrong'));
+    await assert.rejects(attach(media));
+    replace(`${relay}/${name}`, hostedBytes);
+    await assert.rejects(attach({ ...media, path: media.path.replace('relay.', 'other.') }));
+    await attach(media);
+    const updated = await get(id);
+    assert.deepEqual(JSON.parse(updated.image), [media]);
+    assert.equal(updated.state, 'DRAFT');
+    assert.equal(updated.publishDate.getTime(), stamp);
+    assert.equal(updated.group, before.group);
+    await assert.rejects(api.createPost(org, story()));
+    Date.now = () => stamp + 63000;
+    await assert.rejects(api.createPost(org, story()));
+    await edit(id, {
+      state: 'PUBLISHED',
+      releaseId: '34000',
+      publishedAt: new Date(stamp + 12000),
+      releaseURL: 'https://www.facebook.com/reel/34000',
+    });
+    for (const mutate of [
+      (b) => (b.posts[0].settings.made_with_ai = false),
+      (b) => (b.posts[0].value[0].content = 'changed'),
+      (b) => (b.posts[0].settings.post_type = 'post'),
+      (b) => (b.posts[0].value[0].image[0].path = file.path),
+      (b) => b.posts[0].value[0].image.push(file),
+      (b) => (b.type = 'schedule'),
+    ]) {
+      const b = story();
+      mutate(b);
+      await assert.rejects(api.createPost(org, b));
+    }
+    process.env.POSTIZ_DIRECT_HOSTED = JSON.stringify({
+      origin,
+      slots: [{ ...rules.slots[0], story: false }],
+    });
+    await assert.rejects(api.createPost(org, story()));
+    process.env.POSTIZ_DIRECT_HOSTED = JSON.stringify(rules);
+    Date.now = () => stamp + 900000;
+    await assert.rejects(api.createPost(org, story()));
+    Date.now = () => stamp + 63000;
+    const results = await Promise.allSettled([
+      api.createPost(org, story()),
+      api.createPost(org, story()),
+    ]);
+    const ok = results.filter((r) => r.status === 'fulfilled');
+    assert.equal(ok.length, 1);
+    const saved = await get(ok[0].value[0].postId);
+    assert.equal(saved.state, 'QUEUE');
+    assert.equal(JSON.parse(saved.settings).post_type, 'story');
+    assert.deepEqual(JSON.parse(saved.image), story().posts[0].value[0].image);
+    const booking = await claims.claim({ ...parent, format: 'story', draft: 'other-story' });
+    assert.deepEqual(booking, { created: false, owner: saved.id, phase: 'reserved' });
+    await assert.rejects(api.createPost(org, story()));
+    assert.equal(await db.post.count({ where: { integrationId: connection } }), 2);
+  } finally {
+    Date.now = clock;
+    delete process.env.POSTIZ_DIRECT_HOSTED;
+    delete process.env.POSTIZ_DIRECT_HOSTED_ROOT;
+  }
+});
+
 async function attempt(name) {
   const booking = {
     ...syntheticBooking,

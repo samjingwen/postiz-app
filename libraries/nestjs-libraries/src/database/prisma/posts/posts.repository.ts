@@ -942,7 +942,8 @@ export class PostsRepository {
     keepGroup = false,
     // Shared by the posts saved together for several channels, so opening one
     // of them in the editor brings the others.
-    batchId?: string
+    batchId?: string,
+    hostedId?: string
   ) {
     const posts: Post[] = [];
     const uuid = uuidv4();
@@ -1027,21 +1028,25 @@ export class PostsRepository {
       });
 
       posts.push(
-        await this._post.model.post.upsert({
-          where: {
-            id: value.id || uuidv4(),
-          },
-          create: { ...updateData('create') },
-          update: {
-            ...updateData('update'),
-            lastMessage: {
-              disconnect: true,
-            },
-            submittedForOrder: {
-              disconnect: true,
-            },
-          },
-        })
+        hostedId
+          ? await this._post.model.post.create({
+              data: { ...updateData('create'), id: hostedId },
+            })
+          : await this._post.model.post.upsert({
+              where: {
+                id: value.id || uuidv4(),
+              },
+              create: { ...updateData('create') },
+              update: {
+                ...updateData('update'),
+                lastMessage: {
+                  disconnect: true,
+                },
+                submittedForOrder: {
+                  disconnect: true,
+                },
+              },
+            })
       );
 
       if (posts.length === 1) {

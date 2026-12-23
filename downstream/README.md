@@ -63,6 +63,23 @@ Existing hosted drafts retain their transport, and the database reserves the ori
 Keep the ledger available during a provider pause.
 Disable new direct enrollments separately and quarantine outstanding attempts before reverting to a stock worker.
 
+### Finishing an existing hosted campaign
+
+The December 23 compatibility change preserves two narrowly defined operations for previously reviewed hosted bookings during enrollment.
+Both default to disabled.
+`POSTIZ_DIRECT_HOSTED` is a private JSON object containing an exact HTTPS `origin` and a finite `slots` array.
+Each slot binds a hosted Reel `draft`, the ledger `revision`, the scheduled Unix millisecond `at` and an explicit `story` boolean.
+`POSTIZ_DIRECT_HOSTED_ROOT` is a separate read-only mount containing only the public staged files.
+Keep the independent approval checks in the existing submission helper.
+The server checks the staged file locally against the recorded cut without fetching URLs.
+
+An existing draft can acquire its expiring hosted attachment while retaining its settings, caption and slot.
+Only an independently approved hosted companion can use the same attachment after a matching confirmed parent and within its original fifteen-minute interval.
+The server reserves the companion's own Post ID before creating the calendar entry.
+If creation is interrupted, reconcile the outstanding reservation and never resubmit automatically.
+This path cannot select a direct parent, enable direct Stories or approve new footage.
+Remove the transition configuration and mount when the existing commitments finish.
+
 ## Reconcile an interrupted attempt
 
 Use the original calendar entry and its saved revision throughout recovery.
@@ -153,6 +170,13 @@ The source archive at `/source/postiz.tar.gz` contains the exact tracked files, 
 The login screen and calendar link to this archive.
 For verification, unpack it in a clean directory and compare it against `git archive --prefix=postiz/` of the revision on the image label.
 The commit can also be checked out directly from this fork for rebuilding.
+
+For the hosted transition patch only, a small-memory build can reuse its qualified parent.
+Check out `77cc085a`, run the full build above, verify its source and record its local image ID.
+Return to the transition commit, run both offline checks (including `--types`), then run `python3 -B downstream/update.py <parent-image-id>`.
+This checks the exact parent and changed paths, compiles the affected modules in both server applications and compares an unchanged control against its original JavaScript.
+The composer, public schema, dependencies and workflow code stay unchanged.
+Repeat the source download, startup, recovery and workflow replay checks on the new image.
 
 The fork maintainer owns each security upgrade, test run, release record and rollback rehearsal.
 Track official releases, prioritize urgent fixes and pause direct dispatch when necessary.

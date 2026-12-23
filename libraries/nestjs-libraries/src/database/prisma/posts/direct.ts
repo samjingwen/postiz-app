@@ -3,6 +3,8 @@ import { BadRequestException, Injectable } from '@nestjs/common';
 import { CreationMethod, Integration, Post } from '@prisma/client';
 import { Channel, DirectRepository } from './direct.repository';
 import { isDeepStrictEqual } from 'node:util';
+import { randomUUID } from 'node:crypto';
+import { hostedSlot, verifyHostedFile } from './direct.hosted';
 import { draftId, hold } from './direct.approval';
 import { Verified, withSnapshot } from './direct.snapshot';
 import { DirectAttempt } from './direct.attempt';
@@ -218,7 +220,12 @@ export class DirectDelivery {
   workflowError(id: string) {
     return this.repository.workflowError(id);
   }
-  async validate(org: string, body: Input, preview = false) {
+  async validate(
+    org: string,
+    body: Input,
+    preview = false,
+    reserve?: (id: string) => void
+  ) {
     if (!Array.isArray(body?.posts)) return false;
     for (const post of body.posts) {
       rejectDirect(post?.group);
@@ -244,6 +251,13 @@ export class DirectDelivery {
             channel &&
             ['facebook', 'instagram'].includes(channel.providerIdentifier)
           ) {
+            const id = post.value[0]?.id;
+            const companion =
+              !id &&
+              body.type === 'now' &&
+              post.settings?.post_type === 'story' &&
+              channel.providerIdentifier === 'facebook';
+            const slot = id || companion ? hostedSlot(id) : undefined;
             const historic = await this.claims.hosted(
               {
                 platform: channel.providerIdentifier,
@@ -251,15 +265,120 @@ export class DirectDelivery {
               },
               org,
               channel.id,
-              post.value[0]?.id
+              id || slot?.draft
             );
             if (historic) {
+              const value = post.value[0];
+              const media = value.image?.[0];
+              const transition =
+                slot &&
+                slot.revision === historic.revision &&
+                historic.format === 'reel' &&
+                body.posts.length === 1 &&
+                post.value.length === 1 &&
+                !body.republish &&
+                !body.inter &&
+                !body.order &&
+                !post.automationId &&
+                !value.delay &&
+                body.shortLink === false &&
+                body.tags?.length === 0 &&
+                value.image?.length === 1 &&
+                allowed(media, ['id', 'path']) &&
+                identifier(media.id);
+              if (companion) {
+                requireValid(
+                  transition &&
+                    slot?.story &&
+                    !post.group &&
+                    value.content === '' &&
+                    post.settings.made_with_ai === true &&
+                    post.settings.__type === 'facebook' &&
+                    allowed(post.settings, [
+                      '__type',
+                      'post_type',
+                      'made_with_ai',
+                    ]),
+                  'unapproved hosted companion'
+                );
+                const parent = await this.repository.hostedParent(
+                  org,
+                  channel.id,
+                  slot.draft,
+                  slot.at
+                );
+                const parentSettings = JSON.parse(parent?.settings || '{}');
+                const files = JSON.parse(parent?.image || '[]');
+                requireValid(
+                  parent &&
+                    /^[0-9]+$/.test(parent.releaseId || '') &&
+                    parent.releaseURL?.replace(/\/$/, '') ===
+                      `https://www.facebook.com/reel/${parent.releaseId}` &&
+                    parentSettings.post_type === 'post' &&
+                    !marked(parentSettings) &&
+                    parentSettings.made_with_ai === true &&
+                    files.length === 1 &&
+                    files[0].path === media.path,
+                  'hosted parent does not match'
+                );
+                await verifyHostedFile(slot, media.path, historic.asset);
+                requireValid(
+                  Date.now() >= slot.at && Date.now() < slot.at + 900000,
+                  'hosted companion window closed'
+                );
+                // Validation runs twice. Only the final save can reserve a
+                // server-generated Post ID, before any workflow can start.
+                if (reserve) {
+                  const draft = randomUUID();
+                  const result = await this.claims.claim({
+                    draft,
+                    original: historic.original,
+                    asset: historic.asset,
+                    workspace: org,
+                    connection: channel.id,
+                    platform: 'facebook',
+                    native: channel.internalId,
+                    format: 'story',
+                    revision: historic.revision,
+                    transport: 'hosted',
+                  });
+                  requireValid(result.created, 'existing hosted companion');
+                  reserve(draft);
+                }
+                continue;
+              }
               const existing = await this.repository.current(
                 org,
                 post.value[0].id
               );
               const format =
                 post.settings?.post_type === 'story' ? 'story' : 'reel';
+              const sameFile =
+                existing?.image &&
+                isDeepStrictEqual(
+                  JSON.parse(existing.image),
+                  JSON.parse(JSON.stringify(value.image))
+                );
+              if (
+                !sameFile &&
+                transition &&
+                slot &&
+                body.type === 'update' &&
+                existing?.state === 'DRAFT' &&
+                existing.integrationId === channel.id &&
+                existing.group === post.group &&
+                existing.content === value.content &&
+                existing.publishDate.getTime() === slot.at &&
+                Date.now() < slot.at &&
+                isDeepStrictEqual(
+                  JSON.parse(existing.settings || '{}'),
+                  post.settings
+                ) &&
+                format === historic.format
+              ) {
+                await verifyHostedFile(slot, media.path, historic.asset);
+                continue;
+              }
               requireValid(
                 existing &&
                   existing.integrationId === channel.id &&
@@ -268,12 +387,7 @@ export class DirectDelivery {
                   !body.republish &&
                   !body.inter &&
                   post.value.length === 1 &&
-                  isDeepStrictEqual(
-                    JSON.parse(existing.image),
-                    post.value[0].image.map((media: Input) =>
-                      JSON.parse(JSON.stringify(media))
-                    )
-                  ) &&
+                  sameFile &&
                   format === historic.format,
                 'hosted placement changed; reconcile ownership'
               );

@@ -312,7 +312,7 @@ export class DirectClaims implements OnModuleDestroy {
             transport: 'hosted',
             phase: 'reserved',
           },
-          select: { format: true },
+          select: { format: true, revision: true, original: true, asset: true },
         });
         if (historic) return historic;
       }

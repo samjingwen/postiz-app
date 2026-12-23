@@ -1241,7 +1241,12 @@ export class PostsService {
     creationMethod: CreationMethod,
     keepGroup = false
   ): Promise<any[]> {
-    if (await this.direct.validate(orgId, body)) {
+    let hostedId: string | undefined;
+    if (
+      await this.direct.validate(orgId, body, false, (id) => {
+        hostedId = id;
+      })
+    ) {
       return this.direct.create(orgId, body, creationMethod);
     }
     const postList = [];
@@ -1308,7 +1313,8 @@ export class PostsService {
         creationMethod,
         body.inter,
         keepGroup,
-        batchId
+        batchId,
+        hostedId
       );
 
       if (!posts?.length) {
