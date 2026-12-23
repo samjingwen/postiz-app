@@ -19,6 +19,12 @@ type Receipt = {
   public: boolean;
   disclosure: boolean | null;
 };
+type FailedPublication = {
+  failed: true;
+  session: string;
+  native: string;
+  format: 'reel';
+};
 export type Limit = {
   bytes: number;
   from: number;
@@ -35,7 +41,10 @@ export interface UploadOperations {
   transfer(session: Session, offset: number): Promise<void>;
   status(session: Session): Promise<Progress>;
   publish(session: Session): Promise<string | null>;
-  readback(session: Session, candidate: string | null): Promise<Receipt | null>;
+  readback(
+    session: Session,
+    candidate: string | null
+  ): Promise<Receipt | FailedPublication | null>;
   validPermalink(receipt: Receipt): boolean;
 }
 const numeric = (s: unknown): s is string =>
@@ -177,8 +186,19 @@ export class DirectAttempt {
       }
       if (row.phase === 'publishing' || row.phase === 'confirming') {
         const proof = await ops.readback(session, row.candidate);
+        if (!proof) return row;
+        if ('failed' in proof) {
+          if (
+            proof.failed === true &&
+            booking.platform === 'facebook' &&
+            proof.format === booking.format &&
+            proof.native === row.native &&
+            proof.session === row.session
+          )
+            return this.claims.advance(row, 'held');
+          return row;
+        }
         if (
-          !proof ||
           !numeric(proof.release) ||
           proof.session !== row.session ||
           (row.candidate && proof.release !== row.candidate) ||

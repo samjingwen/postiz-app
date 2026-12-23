@@ -13,10 +13,18 @@ if (parsed.errors.length) throw Error('Invalid release configuration');
 const sources = [
   'database/prisma/posts/direct',
   'database/prisma/posts/direct.claims',
-  'integrations/direct.access',
-  'integrations/social/meta.direct.inspect',
   'database/prisma/posts/direct.attempt',
+  'database/prisma/posts/posts.service',
+  'integrations/social/facebook.direct',
+  'integrations/social/meta.direct.transport',
+  'database/prisma/posts/direct.repository',
 ].map(name => `/app/libraries/nestjs-libraries/src/${name}.ts`);
+if (app === 'orchestrator') {
+  sources.push(
+    '/app/apps/orchestrator/src/workflows/index.ts',
+    '/app/apps/orchestrator/src/workflows/post-workflows/direct.page.reel.v1.ts'
+  );
+}
 const program = ts.createProgram(sources, { ...parsed.options, rootDir: '/app' });
 const before = [tsconfigPathsBeforeHookFactory(parsed.options)];
 for (const source of sources) {
@@ -26,7 +34,7 @@ for (const source of sources) {
   const outputs = new Set([js, js + '.map']);
   const result = program.emit(file, (name, code) => {
     if (!outputs.delete(name)) throw Error('Unexpected output');
-    if (source.endsWith('/direct.attempt.ts')) {
+    if (source.endsWith('/direct.repository.ts')) {
       if (name === js && fs.readFileSync(name, 'utf8') !== code) throw Error('Control mismatch');
     } else {
       fs.writeFileSync(name, code);

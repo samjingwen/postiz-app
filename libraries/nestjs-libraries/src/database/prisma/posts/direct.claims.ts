@@ -34,8 +34,8 @@ const next: Partial<Record<Phase, Phase[]>> = {
   transferring: ['transferring', 'processing', 'ready', 'held'],
   processing: ['ready', 'held', 'cancelled'],
   ready: ['publishing', 'cancelled'],
-  publishing: ['confirming', 'confirmed'],
-  confirming: ['confirmed'],
+  publishing: ['confirming', 'confirmed', 'held'],
+  confirming: ['confirmed', 'held'],
 };
 
 function validate(b: Booking) {
@@ -160,7 +160,9 @@ export class DirectClaims implements OnModuleDestroy {
       where: { platform_native: { platform, native } },
     });
     if (!account?.audited) hold('account unavailable or rate limited');
-    return !!account.blockedUntil && account.blockedUntil.getTime() > Date.now();
+    return (
+      !!account.blockedUntil && account.blockedUntil.getTime() > Date.now()
+    );
   }
 
   async available(account: Account) {

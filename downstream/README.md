@@ -8,7 +8,9 @@ Enrollment defaults to off.
 The server checks the selected workspace, connection, native account, brand, account type and format against an operator-managed allowlist.
 The server assigns a reserved draft ID so removing the setting cannot select the hosted provider on replay.
 The scheduling and dispatch checks require an independent approval, the original destination, exact content and a private MP4 snapshot.
-The opt-in code exercises `postWorkflowV113` scheduling and worker activity methods with synthetic eligibility evidence.
+New direct Facebook Page Reels use `directPageReelV1` on the existing Postiz queues.
+The other formats keep `postWorkflowV113`.
+Both use the same Postiz worker activities.
 The [read-only inspector](../libraries/nestjs-libraries/src/integrations/social/meta.direct.inspect.ts) checks the Postiz connection against the Graph API before attempting a transfer.
 An environment switch alone cannot qualify an account.
 An unverified login, missing creation rights or unavailable native disclosure evidence holds the placement.
@@ -97,6 +99,19 @@ A committed provider receipt can repair a failed calendar write without a second
 Keep unresolved records for operator review.
 Provider qualification and the release rollout remain separate gates.
 
+For Facebook Reels, the video's `publish_time` can reflect the upload start.
+Require the Page owner's published video, the exact Reel in the Page listing and a single published Page post with the same Reel permalink and video attachment.
+Use that Page post's `created_time` as the release time, subject to the original time and rights checks.
+Never substitute the video creation time, its last update, the scheduled time or the current clock.
+`DirectDelivery.reconcilePageReel` permits receipt reads on an existing queued or errored entry only after a publication intent.
+Run it only for the exact authorized, still-staged revision.
+It cannot schedule a workflow, start an upload or repeat a publication request.
+
+After the finish request, new direct Page Reel workflows wait 30 seconds for the first confirmation read, then back off to one, two, four, eight and at most fifteen minutes between reads.
+The workflow compacts its history using `continueAsNew` under the same workflow ID in confirmation-only mode.
+The previous 90-check budget only applies before publication intent on this path.
+Rate limits, cancelled decisions and actual rights expiries still apply.
+
 ## Updating the fork
 
 `origin` is the fork.
@@ -171,9 +186,9 @@ The login screen and calendar link to this archive.
 For verification, unpack it in a clean directory and compare it against `git archive --prefix=postiz/` of the revision on the image label.
 The commit can also be checked out directly from this fork for rebuilding.
 
-For the permission backoff fix only, a small-memory build can reuse its qualified parent.
-Check out `d2b13224`, run the full build above, verify its source and record its local image ID.
-Return to the backoff fix, run both offline checks (including `--types`), then run `python3 -B downstream/update.py <parent-image-id>`.
+For the Page receipt change only, a small-memory build can reuse its qualified parent.
+Check out `7548accb`, run the full build above, verify its source and record its local image ID.
+Return to the receipt change, run both offline checks (including `--types`), then run `python3 -B downstream/update.py <parent-image-id>`.
 This checks the exact parent and changed paths, compiles the affected modules in both server applications and compares an unchanged control against its original JavaScript.
 The composer, public schema, dependencies and workflow code stay unchanged.
 Repeat the source download, startup, recovery and workflow replay checks on the new image.

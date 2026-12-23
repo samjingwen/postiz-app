@@ -154,6 +154,32 @@ export class MetaTransport {
     );
   }
 
+  // Only the pinned Page's published posts. Never follow pagination links
+  // or let a caller supply a graph path, fields or a query string.
+  async publishedReels(token: string, from: number) {
+    const { platform, format, native } = this.target;
+    if (
+      platform !== 'facebook' ||
+      format !== 'reel' ||
+      !numeric(native) ||
+      !Number.isSafeInteger(from) ||
+      from <= 0 ||
+      from > Date.now()
+    )
+      hold('invalid Page publication lookup');
+    const query = new URLSearchParams({
+      fields: 'id,created_time,permalink_url,is_published,attachments{target}',
+      since: String(Math.max(0, Math.floor(from / 1000) - 1)),
+      limit: '31',
+    });
+    return this.call(
+      `${graph}${native}/published_posts?${query}`,
+      token,
+      { method: 'GET' },
+      Date.now() + 15000
+    );
+  }
+
   private capacity(c: Capacity) {
     if (
       !c ||

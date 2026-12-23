@@ -1,4 +1,4 @@
-"""Rebuild the permission backoff fix from its verified ARM64 parent (AGPL-3.0-only)."""
+"""Rebuild Page receipt handling from its verified ARM64 parent (AGPL-3.0-only)."""
 
 import hashlib
 import json
@@ -8,7 +8,7 @@ import sys
 
 from build import BASE, ROOT, context, git
 
-PARENT = "d2b13224962692447902a338647a045864b45c11"
+PARENT = "7548accba2c91ff663d4830593974266d6aeb9f1"
 POSTS = "libraries/nestjs-libraries/src/database/prisma/posts/"
 
 
@@ -19,8 +19,12 @@ def main():
     files = {
         POSTS + "direct.ts",
         POSTS + "direct.claims.ts",
-        "libraries/nestjs-libraries/src/integrations/direct.access.ts",
-        "libraries/nestjs-libraries/src/integrations/social/meta.direct.inspect.ts",
+        POSTS + "direct.attempt.ts",
+        POSTS + "posts.service.ts",
+        "libraries/nestjs-libraries/src/integrations/social/facebook.direct.ts",
+        "libraries/nestjs-libraries/src/integrations/social/meta.direct.transport.ts",
+        "apps/orchestrator/src/workflows/index.ts",
+        "apps/orchestrator/src/workflows/post-workflows/direct.page.reel.v1.ts",
     }
     files.update(
         f"downstream/{name}"

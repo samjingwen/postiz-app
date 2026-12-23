@@ -1551,7 +1551,11 @@ export class PostsService {
         try {
           const client = this._temporalService.client.getRawClient();
           if (!client) throw new Error();
-          await client.workflow.start('postWorkflowV113', {
+          const workflow =
+            result.platform === 'facebook' && result.format === 'reel'
+              ? 'directPageReelV1'
+              : 'postWorkflowV113';
+          await client.workflow.start(workflow, {
             workflowId: `post_${id}`,
             taskQueue: 'main',
             workflowIdConflictPolicy: 'FAIL',

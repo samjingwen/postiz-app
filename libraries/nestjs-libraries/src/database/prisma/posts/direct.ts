@@ -7,7 +7,7 @@ import { randomUUID } from 'node:crypto';
 import { hostedSlot, verifyHostedFile } from './direct.hosted';
 import { draftId, hold } from './direct.approval';
 import { Verified, withSnapshot } from './direct.snapshot';
-import { DirectAttempt } from './direct.attempt';
+import { DirectAttempt, type UploadOperations } from './direct.attempt';
 import type {
   PendingCheckResponse,
   PostResponse,
@@ -28,6 +28,12 @@ export type Pin = {
   brand: string;
 };
 type Input = Record<string, any>;
+type PostingChannel = Pick<
+  Integration,
+  'id' | 'organizationId' | 'providerIdentifier'
+>;
+const awaitingReceipt = (phase: string) =>
+  ['publishing', 'confirming', 'confirmed'].includes(phase);
 const identifier = (v: unknown) =>
   typeof v === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(v);
 const allowed = (row: Input, keys: string[]) =>
@@ -471,23 +477,25 @@ export class DirectDelivery {
   private async withApproval<T>(
     org: string,
     id: string,
-    channel: Integration | undefined,
+    channel: PostingChannel | undefined,
     operation: (
       booking: Booking,
       draft: Post,
       destination: Pin,
       video: Verified
     ) => Promise<T>,
-    checkAccess = true
+    checkAccess = true,
+    receiptOnly = false
   ) {
     requireValid(identifier(org) && draftId.test(id), 'invalid placement');
     const draft = await this.repository.current(org, id);
     requireValid(
       draft &&
         draft.group === id &&
-        draft.state === (channel ? 'QUEUE' : 'DRAFT') &&
+        (draft.state === (channel ? 'QUEUE' : 'DRAFT') ||
+          (receiptOnly && channel && draft.state === 'ERROR')) &&
         draft.integration.organizationId === org &&
-        !draft.error &&
+        (!draft.error || (receiptOnly && draft.state === 'ERROR')) &&
         (!channel ||
           (channel.id === draft.integrationId &&
             channel.providerIdentifier ===
@@ -606,7 +614,12 @@ export class DirectDelivery {
           if (!reservation.created)
             hold('existing booking; reconcile before scheduling');
           await this.repository.queue(draft, booking.revision);
-          return { id, state: 'QUEUE' as const, platform: booking.platform };
+          return {
+            id,
+            state: 'QUEUE' as const,
+            platform: booking.platform,
+            format: booking.format,
+          };
         }
       );
     }
@@ -657,8 +670,24 @@ export class DirectDelivery {
       throw new BadBody('direct', '{}', '{}', message);
     }
   }
+  // Operator reconciliation never resumes a workflow or requeues an error.
+  // The only possible provider operation is reading an existing receipt.
+  async reconcilePageReel(org: string, id: string) {
+    requireValid(draftId.test(id), 'expected a direct placement');
+    const row = await this.reference(org, id);
+    requireValid(
+      row && row.integration.providerIdentifier === 'facebook',
+      'expected a Page Reel'
+    );
+    return this.progress(
+      row.integration,
+      { directDraft: id, confirmation: true },
+      true
+    );
+  }
+
   async progress(
-    channel: Integration,
+    channel: PostingChannel,
     data: Input,
     readsOnly: boolean
   ): Promise<PendingCheckResponse> {
@@ -666,12 +695,29 @@ export class DirectDelivery {
       const id = data?.directDraft;
       if (!draftId.test(id) || (channel as Input)?.directDraft !== id)
         hold('invalid workflow reference');
+      const receiptOnly = data.confirmation === true;
+      if (receiptOnly && !readsOnly) hold('confirmation cannot publish');
       return await this.withApproval(
         channel.organizationId,
         id,
         channel,
         async (booking, draft, pin, video) => {
           const owner = await this.claims.owner(booking);
+          const pageReel = pin.platform === 'facebook' && pin.format === 'reel';
+          if (
+            receiptOnly &&
+            (!pageReel || !awaitingReceipt(owner.phase) || !owner.session)
+          )
+            hold('no Page Reel publication to reconcile');
+          const pending = (phase: string) => ({
+            status: 'pending' as const,
+            pendingData: {
+              directDraft: id,
+              ...(pageReel && awaitingReceipt(phase)
+                ? { confirmation: true }
+                : {}),
+            },
+          });
           if (process.env.POSTIZ_DIRECT_DISPATCH !== 'v1')
             hold('provider not qualified');
           if (
@@ -688,32 +734,57 @@ export class DirectDelivery {
           }
           // Each operation verifies the live grant. During a read cooldown
           // Temporal can wait without sending another request to the provider.
-          if (await this.claims.cooling(pin))
-            return { status: 'pending' as const, pendingData: { directDraft: id } };
-          const ops = await this.access.operations({
-            pin,
-            video,
-            content: draft.content,
-            claims: this.claims,
-            authorize: async () => {
-              if (
-                process.env.POSTIZ_DIRECT_DISPATCH !== 'v1' ||
-                !isDeepStrictEqual(
-                  await this.withApproval(channel.organizationId, id, channel,
-                    async (current) => current, false),
-                  booking
-                )
-              ) {
-                hold('approval changed before operation');
+          if (await this.claims.cooling(pin)) return pending(owner.phase);
+          const ops: UploadOperations | null = await this.access
+            .operations({
+              pin,
+              video,
+              content: draft.content,
+              claims: this.claims,
+              authorize: async () => {
+                if (receiptOnly) hold('confirmation cannot publish');
+                if (
+                  process.env.POSTIZ_DIRECT_DISPATCH !== 'v1' ||
+                  !isDeepStrictEqual(
+                    await this.withApproval(
+                      channel.organizationId,
+                      id,
+                      channel,
+                      async (current) => current,
+                      false
+                    ),
+                    booking
+                  )
+                ) {
+                  hold('approval changed before operation');
+                }
+              },
+            })
+            .catch(async (error) => {
+              if (!(error instanceof MetaReadLimit)) throw error;
+              await this.claims.cooldown(pin, error.seconds);
+              return null;
+            });
+          if (!ops) return pending(owner.phase);
+          if (receiptOnly) {
+            const read = ops.readback;
+            ops.readback = async (session, candidate) => {
+              const proof = await read(session, candidate);
+              if (proof) {
+                const current = await this.withApproval(
+                  channel.organizationId,
+                  id,
+                  channel,
+                  async (b) => b,
+                  false,
+                  true
+                );
+                if (!isDeepStrictEqual(current, booking))
+                  hold('receipt revision changed');
               }
-            },
-          }).catch(async (error) => {
-            if (!(error instanceof MetaReadLimit)) throw error;
-            await this.claims.cooldown(pin, error.seconds);
-            return null;
-          });
-          if (!ops)
-            return { status: 'pending' as const, pendingData: { directDraft: id } };
+              return proof;
+            };
+          }
           const g = video.grant;
           const result = await this.attempts
             .calendarStep(
@@ -739,15 +810,14 @@ export class DirectDelivery {
                   'confirmed',
                 ].includes(after.phase)
               ) {
-                return {
-                  status: 'pending' as const,
-                  pendingData: { directDraft: id },
-                };
+                return pending(after.phase);
               }
               hold('reconciliation required');
             });
           if (result.status === 'completed') return result;
           const current = await this.claims.owner(booking);
+          if (current.phase === 'held')
+            hold('provider reported a failure; check this placement');
           if (
             readsOnly &&
             ['started', 'transferring', 'ready'].includes(current.phase)
@@ -757,11 +827,12 @@ export class DirectDelivery {
               pendingData: { directDraft: id },
             };
           }
-          return result;
+          return pending(current.phase);
         },
         // operations() performs full live validation here and again before
         // writes. Avoid duplicating all Graph calls for each status read.
-        false
+        false,
+        receiptOnly
       );
     } catch (error) {
       throw new BadBody(

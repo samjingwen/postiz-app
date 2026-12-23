@@ -3,6 +3,36 @@ import type { ProviderContext } from '../direct.access';
 import { MetaTransport, uploadSession } from './meta.direct.transport';
 import { publishedTime, reelPermalink } from './meta.direct.inspect';
 import { hold } from '../../database/prisma/posts/direct.approval';
+
+// For resumed Reels, the video object's publish_time can be the time
+// upload initialization created the video, even before the finish request.
+// Date the actual Page post, matching both its permalink and attachment.
+function pagePostTime(data: unknown, page: string, video: string) {
+  if (!Array.isArray(data)) return null;
+  const matches = data.filter((post) => {
+    const files = post?.attachments?.data;
+    return (
+      reelPermalink(post?.permalink_url, video) ||
+      (Array.isArray(files) && files.some((f) => f?.target?.id === video))
+    );
+  });
+  if (matches.length !== 1) return null;
+  const [post] = matches;
+  const files = post?.attachments?.data;
+  if (
+    post?.is_published !== true ||
+    typeof post.id !== 'string' ||
+    !/^[1-9]\d*_[1-9]\d*$/.test(post.id) ||
+    post.id.split('_')[0] !== page ||
+    !reelPermalink(post.permalink_url, video) ||
+    !Array.isArray(files) ||
+    files.length !== 1 ||
+    files[0]?.target?.id !== video ||
+    post.attachments?.paging?.next
+  )
+    return null;
+  return publishedTime(post.created_time);
+}
 import type { UploadOperations } from '../../database/prisma/posts/direct.attempt';
 
 export function pageVideo(
@@ -166,8 +196,20 @@ export function pageVideo(
       );
       const status = video.status as Record<string, any>;
       const phase = status?.publishing_phase;
-      const publishedAt = publishedTime(phase?.publish_time);
       const creator = video.from as { id: string };
+      if (
+        !story &&
+        video.id === session.id &&
+        creator?.id === pin.native &&
+        phase?.publish_status === 'error' &&
+        phase.status === 'error'
+      )
+        return {
+          failed: true as const,
+          session: session.id,
+          native: pin.native,
+          format: 'reel' as const,
+        };
       if (
         video.id !== session.id ||
         creator?.id !== pin.native ||
@@ -176,11 +218,12 @@ export function pageVideo(
         !['complete', 'completed'].includes(phase.status) ||
         phase.error ||
         phase.errors?.length ||
-        !publishedAt ||
         (!exempt && typeof video.is_ai_generated !== 'boolean')
       )
         return null;
       if (story) {
+        const publishedAt = publishedTime(phase.publish_time);
+        if (!publishedAt) return null;
         const stories = await http.read(
           token,
           pin.native,
@@ -219,6 +262,15 @@ export function pageVideo(
       if (
         !Array.isArray(list.data) ||
         !list.data.some((item) => item?.id === session.id)
+      )
+        return null;
+      const posts = await http.publishedReels(token, grant.publishAt);
+      const publishedAt = pagePostTime(posts.data, pin.native, session.id);
+      if (
+        !publishedAt ||
+        publishedAt.getTime() < grant.publishAt ||
+        publishedAt.getTime() >= grant.windowEnd ||
+        publishedAt.getTime() > Date.now()
       )
         return null;
       return {

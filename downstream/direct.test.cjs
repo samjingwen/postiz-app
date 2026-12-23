@@ -1155,6 +1155,21 @@ test('revocation after intent or a missed window cannot be retried as a fresh wr
   assert.equal(calls.start, 0);
 });
 
+test('only a matching negative Page receipt stops further checks without a retry', async () => {
+  const { provider, calls, step, session, booking } = await attempt('x-rejected');
+  for (let i = 0; i < 4; i++) await step();
+  const rejected = { failed: true, session, native: booking.native, format: 'reel' };
+  for (const wrong of [{ native: '11111' }, { session: '99999' }, { format: 'story' }]) {
+    provider.readback = async () => ({ ...rejected, ...wrong });
+    assert.equal((await step(true)).phase, 'confirming');
+  }
+  provider.readback = async () => rejected;
+  assert.equal((await step(true)).phase, 'held');
+  provider.readback = async () => assert.fail('held result read again');
+  assert.equal((await step()).phase, 'held');
+  assert.equal(calls.finish, 1);
+});
+
 test('reconciliation annotates the same calendar entry and repairs its receipt without publication', async () => {
   const fixture = await approved();
   const { id, grant } = fixture;
@@ -1422,7 +1437,89 @@ function harness(provider, proof) {
   return {
     api: new PublicIntegrationsController(channels, posts),
     worker: new PostActivity(posts),
+    delivery,
     starts,
+  };
+}
+
+test('Page receipt waits span more than 90 checks without another mutation', async () => {
+  const temporal = load.resolve('@temporalio/workflow');
+  const saved = require.cache[temporal];
+  const path = './apps/orchestrator/src/workflows/post-workflows/direct.page.reel.v1';
+  const postId = 'mdv_1_081d4b2f-e37e-4d57-9987-1a8320810001';
+  const input = { postId, organizationId: 'lab', taskQueue: 'facebook' };
+  const integration = { organizationId: 'lab', providerIdentifier: 'facebook', directDraft: postId };
+  const post = { id: postId, state: 'QUEUE', integration, publishDate: new Date(0) };
+  const pendingData = { directDraft: postId };
+  const proof = { ...pendingData, confirmation: true };
+  const timers = [];
+  const calls = { start: 0, finish: 0, read: 0, confirmed: 0, failed: 0, compact: 0 };
+  let invalid = false;
+  const activities = {
+    getPost: async () => post,
+    getPostsList: async () => [post],
+    postSocialPending: async () => {
+      calls.start++;
+      return [{ status: 'pending', pendingData }];
+    },
+    checkPostStatus: async (_, data) => {
+      if (!data.confirmation || invalid) return { status: 'ready', pendingData: data };
+      calls.read++;
+      return calls.read < 102
+        ? { status: 'pending', pendingData: proof }
+        : { status: 'completed', postId: '82001', releaseURL: 'https://example.invalid/82001' };
+    },
+    finalizePost: async () => {
+      calls.finish++;
+      return { status: 'pending', pendingData: proof };
+    },
+    updatePost: async () => calls.confirmed++,
+    changeState: async () => calls.failed++,
+  };
+  try {
+    let run;
+    require.cache[temporal] = {
+      loaded: true,
+      exports: {
+        defineSignal: () => 'poke',
+        setHandler: () => {},
+        proxyActivities: () => activities,
+        sleep: async (ms) => timers.push(ms),
+        continueAsNew: async (arg) => {
+          calls.compact++;
+          assert.deepEqual(arg, { ...input, confirmation: true });
+          return run(arg);
+        },
+      },
+    };
+    run = load(path).directPageReelV1;
+    await run(input);
+    assert.deepEqual(calls, { start: 1, finish: 1, read: 102, confirmed: 1, failed: 0, compact: 2 });
+    assert.deepEqual(timers.slice(0, 6), [30000, 60000, 120000, 240000, 480000, 900000]);
+    assert.ok(timers.slice(6).every((t) => t === 900000));
+    invalid = true;
+    await run({ ...input, confirmation: true });
+    assert.equal(calls.finish, 1);
+    assert.equal(calls.start, 1);
+    assert.equal(calls.failed, 1);
+    post.state = 'DRAFT';
+    await run(input);
+    assert.equal(calls.start, 1);
+  } finally {
+    if (saved) require.cache[temporal] = saved;
+    else delete require.cache[temporal];
+    delete require.cache[load.resolve(path)];
+  }
+});
+
+function pagePost(id, created, changes = {}) {
+  return {
+    id: `${pin.native}_44201`,
+    is_published: true,
+    permalink_url: `https://www.facebook.com/reel/${id}/`,
+    created_time: new Date(created).toISOString().replace('Z', '+0000'),
+    attachments: { data: [{ target: { id } }] },
+    ...changes,
   };
 }
 
@@ -1482,6 +1579,8 @@ test('Page Reel from schedule through pending activities, lost finish and verifi
     }
     if (u.pathname.endsWith('/video_reels'))
       return Response.json({ data: mode === 'feed' ? [] : [{ id: '87001' }] });
+    if (u.pathname.endsWith('/published_posts'))
+      return Response.json({ data: [pagePost('87001', grant.publishAt)] });
     assert.equal(u.pathname, '/v27.0/87001');
     return Response.json({
       id: '87001',
@@ -1505,7 +1604,7 @@ test('Page Reel from schedule through pending activities, lost finish and verifi
   const provider = new FacebookProvider();
   const factory = provider.directUpload;
   provider.directUpload = (ctx) => factory(ctx, wire);
-  const { api, worker, starts } = harness(provider, proof);
+  const { api, worker, delivery, starts } = harness(provider, proof);
   const schedule = () => api.changePostStatus(org, id, { status: 'schedule' });
   const clock = Date.now;
   try {
@@ -1525,6 +1624,7 @@ test('Page Reel from schedule through pending activities, lost finish and verifi
     assert.equal(starts.length, 0);
     await schedule();
     assert.equal(starts.length, 1);
+    assert.equal(starts[0].name, 'directPageReelV1');
     assert.equal(starts[0].options.workflowId, `post_${id}`);
     assert.doesNotMatch(JSON.stringify(starts), /token|PRIVATE|uploads|caption|Authorization/);
     await assert.rejects(schedule(), /inactive/);
@@ -1532,6 +1632,8 @@ test('Page Reel from schedule through pending activities, lost finish and verifi
     proof.quota.checkedAt = Date.now();
     const list = await worker.getPostsList(org.id, id);
     const channel = list[0].integration;
+    await assert.rejects(delivery.reconcilePageReel(org.id, id), /publication to reconcile/);
+    assert.deepEqual(calls, { start: 0, transfer: 0, finish: 0 });
     const [pending] = await worker.postSocialPending(channel, list);
     const data = pending.pendingData;
     assert.deepEqual(data, { directDraft: id });
@@ -1540,16 +1642,26 @@ test('Page Reel from schedule through pending activities, lost finish and verifi
     assert.equal((await check()).status, 'ready');
     await finalize();
     assert.equal((await check()).status, 'ready');
-    assert.equal((await finalize()).status, 'pending');
+    const waiting = await finalize();
+    assert.equal(waiting.status, 'pending');
+    assert.equal(waiting.pendingData.confirmation, true);
+    await assert.rejects(worker.finalizePost(channel, waiting.pendingData), /cannot publish/);
     for (mode of ['feed', 'other', 'disclosure']) {
       assert.equal((await check()).status, 'pending');
       assert.equal((await get(id)).releaseId, null);
     }
+    await worker.changeState(id, 'ERROR');
+    await assert.rejects(check(), /inactive draft/);
+    assert.equal((await delivery.reconcilePageReel(org.id, id)).status, 'pending');
+    assert.equal((await get(id)).state, 'ERROR');
     mode = 'verified';
-    const result = await check();
+    const result = await delivery.reconcilePageReel(org.id, id);
     assert.deepEqual(result, { status: 'completed', postId: '87001', releaseURL: link });
     await worker.updatePost(id, result.postId, result.releaseURL);
     assert.equal((await get(id)).publishedAt.getTime(), grant.publishAt);
+    assert.equal((await get(id)).error, null);
+    assert.equal((await get(id)).state, 'PUBLISHED');
+    assert.equal(starts.length, 1);
     assert.deepEqual(calls, { start: 1, transfer: 1, finish: 1 });
   } finally {
     Date.now = clock;
@@ -1657,6 +1769,11 @@ test('a reviewed exempt Page Reel needs no label field, while its caption and re
       }
       assert.equal(u.searchParams.get('fields').includes('is_ai_generated'), false);
       if (u.pathname.endsWith('/video_reels')) return Response.json({ data: [{ id: '87555' }] });
+      if (u.pathname.endsWith('/published_posts')) {
+        assert.equal(init.method, 'GET');
+        assert.equal(u.pathname, `/v27.0/${pin.native}/published_posts`);
+        return Response.json({ data: [pagePost('87555', grant.publishAt + 5000)] });
+      }
       return Response.json({
         id: '87555',
         from: { id: pin.native },
@@ -1666,7 +1783,7 @@ test('a reviewed exempt Page Reel needs no label field, while its caption and re
           uploading_phase: { status: 'complete', bytes_transferred: cut.length },
           processing_phase: { status: finished ? 'complete' : 'not_started' },
           publishing_phase: finished
-            ? { status: 'completed', publish_status: 'published', publish_time: grant.publishAt / 1000 }
+            ? { status: 'completed', publish_status: 'published', publish_time: grant.publishAt / 1000 - 3600 }
             : { status: 'not_started' },
         },
       });
@@ -1709,6 +1826,7 @@ test('a reviewed exempt Page Reel needs no label field, while its caption and re
     assert.equal((await worker.checkPostStatus(channel, pending.pendingData)).status, 'ready');
     await worker.finalizePost(channel, pending.pendingData);
     assert.equal((await worker.checkPostStatus(channel, pending.pendingData)).postId, '87555');
+    assert.equal((await get(id)).publishedAt.getTime(), grant.publishAt + 5000);
     assert.equal(finished, 1);
     assert.equal(transferred, 1);
   } finally {
@@ -1716,6 +1834,48 @@ test('a reviewed exempt Page Reel needs no label field, while its caption and re
     Date.now = clock;
     delete process.env.POSTIZ_DIRECT_DISPATCH;
   }
+});
+
+test('only the exact published Page post can date a Reel, even if the upload timestamp looks valid', async () => {
+  const id = '82551';
+  const at = Math.floor(Date.now() / 1000) * 1000 - 90000;
+  const grant = { bytes: bytes.length, durationMs: 4000, publishAt: at,
+    settings: { made_with_ai: false }, disclosureNotRequired: true, windowEnd: at + 60000 };
+  const proof = {
+    native: pin.native, account: 'page', tasks: ['CREATE_CONTENT'], login: 'facebook',
+    grantType: 'page', disclosureSupported: false, reelReadbackVerified: true,
+    quota: { checkedAt: Date.now(), used: 1, limit: 30 },
+  };
+  const exact = pagePost(id, at + 5000);
+  let posts = [];
+  const ops = new FacebookProvider().directUpload(
+    { pin, proof, video: { grant }, claims, token: 'synthetic' },
+    async (url, init) => {
+      assert.equal(init.method, 'GET');
+      const u = new URL(url);
+      if (u.pathname.endsWith('/published_posts')) {
+        assert.equal(u.pathname, `/v27.0/${pin.native}/published_posts`);
+        assert.equal(u.searchParams.get('fields'), 'id,created_time,permalink_url,is_published,attachments{target}');
+        return Response.json({ data: posts });
+      }
+      if (u.pathname.endsWith('/video_reels')) return Response.json({ data: [{ id }] });
+      return Response.json({ id, from: { id: pin.native }, permalink_url: `/reel/${id}/`,
+        status: { video_status: 'ready', publishing_phase: {
+          status: 'completed', publish_status: 'published', publish_time: at / 1000 + 1,
+        } } });
+    }
+  );
+  const read = () => ops.readback({ id, versioned: true }, null);
+  for (posts of [
+    [], [exact, exact], [{ ...exact, is_published: false }],
+    [{ ...exact, id: '91111_44201' }], [{ ...exact, created_time: 'invalid' }],
+    [{ ...exact, attachments: { data: [{ target: { id: '82552' } }] } }],
+    [{ ...exact, attachments: { data: [] } }],
+    [{ ...exact, permalink_url: `https://example.invalid/reel/${id}/` }],
+    [pagePost(id, at - 1000)], [pagePost(id, at + 60000)],
+  ]) assert.equal(await read(), null);
+  posts = [pagePost('93000', at + 8000), exact];
+  assert.equal((await read()).publishedAt.getTime(), at + 5000);
 });
 
 test('Page Stories use fresh footage, separate approval, a verified companion and matching Story IDs', async () => {
