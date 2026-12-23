@@ -13,6 +13,11 @@ const numeric = (v: unknown): v is string =>
   typeof v === 'string' && /^[1-9][0-9]{0,39}$/.test(v);
 type Input = Record<string, any>;
 type Evidence = Record<string, boolean | number>;
+export class MetaReadLimit extends Error {
+  constructor(readonly seconds: number) {
+    super('Meta permission checks are rate limited');
+  }
+}
 export type Login = {
   rootInternalId: string | null;
   refreshToken: string | null;
@@ -22,7 +27,7 @@ export type Login = {
 export const metaDirectAccess: AccessCheck = {
   renewal: 'reconnect',
   async inspect(token, pin, login) {
-    const result = await inspectMeta(token, pin, login);
+    const result = await inspectMeta(token, pin, login, fetch, true);
     if (!result.proof) throw new Error('Provider evidence unavailable');
     return result.proof;
   },
@@ -95,7 +100,8 @@ export async function inspectMeta(
   token: string,
   pin: Pin,
   login: Login,
-  wire: typeof fetch = fetch
+  wire: typeof fetch = fetch,
+  stopOnLimit = false
 ) {
   const flags: Evidence = {};
   const codes: Record<string, number> = {};
@@ -151,11 +157,22 @@ export async function inspectMeta(
         object.error
       ) {
         const code = object?.error?.code;
+        if (
+          stopOnLimit &&
+          (response.status === 429 || [4, 17, 32, 613, 80001].includes(code))
+        ) {
+          const raw = response.headers.get('retry-after') || '';
+          const delay = /^\d{1,8}$/.test(raw)
+            ? Number(raw)
+            : Math.ceil((Date.parse(raw) - Date.now()) / 1000);
+          throw new MetaReadLimit(Number.isFinite(delay) ? Math.max(180, delay) : 180);
+        }
         codes[label] = Number.isSafeInteger(code) ? code : response.status;
         return {};
       }
       return object;
-    } catch {
+    } catch (error) {
+      if (error instanceof MetaReadLimit) throw error;
       codes[label] = 0;
       return {};
     }

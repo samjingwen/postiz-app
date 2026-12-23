@@ -10,7 +10,7 @@ import type { Verified } from '../database/prisma/posts/direct.snapshot';
 import type { DirectClaims } from '../database/prisma/posts/direct.claims';
 import type { UploadOperations } from '../database/prisma/posts/direct.attempt';
 import type { Login } from './social/meta.direct.inspect';
-import { pageCredential } from './social/meta.direct.inspect';
+import { MetaReadLimit, pageCredential } from './social/meta.direct.inspect';
 
 // Providers own the account-specific readback and must explicitly support renewal.
 // No authorization data is returned to a workflow, API caller or post record.
@@ -142,7 +142,8 @@ export class DirectAccess {
         refreshToken: row.refreshToken,
         tokenExpiration: row.tokenExpiration,
       });
-    } catch {
+    } catch (error) {
+      if (error instanceof MetaReadLimit) throw error;
       // Errors from an SDK may contain full request headers or URLs.
       hold('could not verify this channel');
     }

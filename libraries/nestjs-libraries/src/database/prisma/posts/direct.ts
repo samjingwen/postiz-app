@@ -13,6 +13,7 @@ import type {
   PostResponse,
 } from '@gitroom/nestjs-libraries/integrations/social/social.integrations.interface';
 import { DirectAccess } from '@gitroom/nestjs-libraries/integrations/direct.access';
+import { MetaReadLimit } from '@gitroom/nestjs-libraries/integrations/social/meta.direct.inspect';
 import { Booking, DirectClaims } from './direct.claims';
 import { BadBody } from '@gitroom/nestjs-libraries/integrations/social.abstract';
 import type { CreatePostDto } from '@gitroom/nestjs-libraries/dtos/posts/create.post.dto';
@@ -476,7 +477,8 @@ export class DirectDelivery {
       draft: Post,
       destination: Pin,
       video: Verified
-    ) => Promise<T>
+    ) => Promise<T>,
+    checkAccess = true
   ) {
     requireValid(identifier(org) && draftId.test(id), 'invalid placement');
     const draft = await this.repository.current(org, id);
@@ -548,7 +550,7 @@ export class DirectDelivery {
             }
           }
         }
-        await this.access.verify(destination);
+        if (checkAccess) await this.access.verify(destination);
         // Hashing may take time. Re-read eligibility before allowing a transition.
         const current = await this.repository.current(org, id);
         requireValid(
@@ -684,6 +686,10 @@ export class DirectDelivery {
               pendingData: { directDraft: id },
             };
           }
+          // Each operation verifies the live grant. During a read cooldown
+          // Temporal can wait without sending another request to the provider.
+          if (await this.claims.cooling(pin))
+            return { status: 'pending' as const, pendingData: { directDraft: id } };
           const ops = await this.access.operations({
             pin,
             video,
@@ -693,14 +699,21 @@ export class DirectDelivery {
               if (
                 process.env.POSTIZ_DIRECT_DISPATCH !== 'v1' ||
                 !isDeepStrictEqual(
-                  await this.verify(channel.organizationId, id, channel),
+                  await this.withApproval(channel.organizationId, id, channel,
+                    async (current) => current, false),
                   booking
                 )
               ) {
                 hold('approval changed before operation');
               }
             },
+          }).catch(async (error) => {
+            if (!(error instanceof MetaReadLimit)) throw error;
+            await this.claims.cooldown(pin, error.seconds);
+            return null;
           });
+          if (!ops)
+            return { status: 'pending' as const, pendingData: { directDraft: id } };
           const g = video.grant;
           const result = await this.attempts
             .calendarStep(
@@ -745,7 +758,10 @@ export class DirectDelivery {
             };
           }
           return result;
-        }
+        },
+        // operations() performs full live validation here and again before
+        // writes. Avoid duplicating all Graph calls for each status read.
+        false
       );
     } catch (error) {
       throw new BadBody(

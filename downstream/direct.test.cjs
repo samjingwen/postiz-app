@@ -1677,7 +1677,7 @@ test('a reviewed exempt Page Reel needs no label field, while its caption and re
   try {
     process.env.POSTIZ_DIRECT_DISPATCH = 'v1';
     await assert.rejects(schedule(), /explicitly establish/);
-    save({ disclosureNotRequired: true });
+    save({ disclosureNotRequired: true, untilCancelled: true, windowEnd: null, rightsUntil: null });
     proof.reelReadbackVerified = false;
     await assert.rejects(schedule(), /evidence/);
     proof.reelReadbackVerified = true;
@@ -1688,14 +1688,31 @@ test('a reviewed exempt Page Reel needs no label field, while its caption and re
     const list = await worker.getPostsList(org.id, id);
     const channel = list[0].integration;
     const [pending] = await worker.postSocialPending(channel, list);
-    for (let n = 0; n < 2; n++) {
-      assert.equal((await worker.checkPostStatus(channel, pending.pendingData)).status, 'ready');
-      await worker.finalizePost(channel, pending.pendingData);
+    assert.equal((await worker.checkPostStatus(channel, pending.pendingData)).status, 'ready');
+    await worker.finalizePost(channel, pending.pendingData);
+    const { MetaReadLimit } = load(`${lib}/integrations/social/meta.direct.inspect`);
+    const inspect = provider.directAccess.inspect;
+    let probes = 0;
+    provider.directAccess.inspect = async () => {
+      probes++;
+      throw new MetaReadLimit(180);
+    };
+    for (let i = 0; i < 3; i++) {
+      assert.equal((await worker.checkPostStatus(channel, pending.pendingData)).status, 'pending');
     }
+    assert.equal(probes, 1);
+    assert.equal(finished, 0);
+    assert.equal(transferred, 1);
+    provider.directAccess.inspect = inspect;
+    Date.now = () => grant.publishAt + 181001;
+    proof.quota.checkedAt = Date.now();
+    assert.equal((await worker.checkPostStatus(channel, pending.pendingData)).status, 'ready');
+    await worker.finalizePost(channel, pending.pendingData);
     assert.equal((await worker.checkPostStatus(channel, pending.pendingData)).postId, '87555');
     assert.equal(finished, 1);
     assert.equal(transferred, 1);
   } finally {
+    await db.$executeRaw`UPDATE postiz_delivery."DeliveryAccount" SET "blockedUntil"=NULL WHERE native='90001'`;
     Date.now = clock;
     delete process.env.POSTIZ_DIRECT_DISPATCH;
   }
@@ -2185,6 +2202,11 @@ test('Graph inspection is read-only, pins both identities and exposes no authori
   process.env.FACEBOOK_APP_SECRET = 'fixture-only';
   try {
     const inspect = () => inspectMeta('fixture-page', pin, login, wire);
+    await assert.rejects(
+      inspectMeta('fixture-page', pin, login, async () =>
+        Response.json({ error: { code: 4 } }, { status: 400, headers: { 'Retry-After': '240' } }), true),
+      (err) => err.seconds === 240
+    );
     const valid = await inspect();
     assert.equal(valid.proof.disclosureSupported, true);
     assert.equal(valid.flags.current, true);

@@ -11,8 +11,10 @@ process.chdir(`/app/apps/${app}`);
 const parsed = ts.getParsedCommandLineOfConfigFile(path.resolve('tsconfig.release.json'), {}, ts.sys);
 if (parsed.errors.length) throw Error('Invalid release configuration');
 const sources = [
-  'database/prisma/posts/direct.approval',
-  'integrations/social/facebook.direct',
+  'database/prisma/posts/direct',
+  'database/prisma/posts/direct.claims',
+  'integrations/direct.access',
+  'integrations/social/meta.direct.inspect',
   'database/prisma/posts/direct.attempt',
 ].map(name => `/app/libraries/nestjs-libraries/src/${name}.ts`);
 const program = ts.createProgram(sources, { ...parsed.options, rootDir: '/app' });

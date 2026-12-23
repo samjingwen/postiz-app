@@ -155,11 +155,16 @@ export class DirectClaims implements OnModuleDestroy {
     });
   }
 
-  async available({ platform, native }: Account) {
+  async cooling({ platform, native }: Account) {
     const account = await this.store().deliveryAccount.findUnique({
       where: { platform_native: { platform, native } },
     });
-    if (!account?.audited || account.blockedUntil?.getTime() > Date.now()) {
+    if (!account?.audited) hold('account unavailable or rate limited');
+    return !!account.blockedUntil && account.blockedUntil.getTime() > Date.now();
+  }
+
+  async available(account: Account) {
+    if (await this.cooling(account)) {
       hold('account unavailable or rate limited');
     }
   }

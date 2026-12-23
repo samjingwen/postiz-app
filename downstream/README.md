@@ -171,9 +171,9 @@ The login screen and calendar link to this archive.
 For verification, unpack it in a clean directory and compare it against `git archive --prefix=postiz/` of the revision on the image label.
 The commit can also be checked out directly from this fork for rebuilding.
 
-For the Reel handoff fix only, a small-memory build can reuse its qualified parent.
-Check out `46bc7ebb`, run the full build above, verify its source and record its local image ID.
-Return to the handoff fix, run both offline checks (including `--types`), then run `python3 -B downstream/update.py <parent-image-id>`.
+For the permission backoff fix only, a small-memory build can reuse its qualified parent.
+Check out `d2b13224`, run the full build above, verify its source and record its local image ID.
+Return to the backoff fix, run both offline checks (including `--types`), then run `python3 -B downstream/update.py <parent-image-id>`.
 This checks the exact parent and changed paths, compiles the affected modules in both server applications and compares an unchanged control against its original JavaScript.
 The composer, public schema, dependencies and workflow code stay unchanged.
 Repeat the source download, startup, recovery and workflow replay checks on the new image.
@@ -189,6 +189,9 @@ For a local Page Reel, Meta can report `upload_complete` and the exact received 
 The [Reels API](https://developers.facebook.com/documentation/video-api/guides/reels-publishing) uses `finish` to close the upload.
 For this state require a complete upload, an exact byte count, no reported errors and no prior publication before the finish request.
 Only subsequent provider readback can confirm a public Reel.
+When Meta throttles a permission check, the pending workflow waits at least three minutes and respects longer provider cooldowns.
+The worker still verifies live permissions before any provider write.
+There is no automatic second finish or replacement session.
 
 The fork maintainer owns each security upgrade, test run, release record and rollback rehearsal.
 Track official releases, prioritize urgent fixes and pause direct dispatch when necessary.
