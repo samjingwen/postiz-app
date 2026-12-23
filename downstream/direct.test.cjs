@@ -470,6 +470,32 @@ test('a queued job cannot outlive its grant, change cut, switch channel or survi
   }
 });
 
+test('only explicit Reel decisions can remain active until publication or cancellation', async () => {
+  const { grant, path, target, stored, save } = await approved();
+  const clock = Date.now;
+  const read = () => withSnapshot(target,
+    { phase: 'dispatch', revision: sha(fs.readFileSync(path)) }, stored, file.path, async () => true);
+  try {
+    const later = grant.windowEnd + 86400000;
+    Date.now = () => later;
+    save({ windowEnd: null, rightsUntil: null });
+    await assert.rejects(read(), /approval/);
+    save({ untilCancelled: true });
+    await assert.rejects(read(), /approval/);
+    save({ untilCancelled: true, windowEnd: null });
+    await assert.rejects(read(), /time window/);
+    save({ untilCancelled: true, windowEnd: null, rightsUntil: null });
+    assert.equal(await read(), true);
+    Date.now = () => grant.publishAt - 1;
+    await assert.rejects(read(), /time window/);
+    Date.now = () => later;
+    fs.unlinkSync(path);
+    await assert.rejects(withSnapshot(target, { phase: 'schedule' }, stored, file.path, async () => true), /approval/);
+  } finally {
+    Date.now = clock;
+  }
+});
+
 test('verified snapshot supports local URL variants and exact offset reads without URL fetching', async () => {
   const { target, stored } = await approved();
   for (const url of [
@@ -1531,6 +1557,55 @@ test('Page Reel from schedule through pending activities, lost finish and verifi
   }
 });
 
+test('a fully received Page Reel can finish before processing starts; partial and conflicting uploads cannot', async () => {
+  const session = { id: '81518', versioned: true };
+  const grant = {
+    bytes: bytes.length, durationMs: 4000, settings: { made_with_ai: false },
+    disclosureNotRequired: true, windowEnd: Date.now() + 60000,
+  };
+  const proof = {
+    native: pin.native, account: 'page', tasks: ['CREATE_CONTENT'], login: 'facebook',
+    grantType: 'page', disclosureSupported: false, reelReadbackVerified: true,
+    quota: { checkedAt: Date.now(), used: 2, limit: 30 },
+  };
+  const status = {
+    video_status: 'upload_complete',
+    uploading_phase: { status: 'complete', bytes_transferred: grant.bytes },
+    processing_phase: { status: 'not_started' },
+    publishing_phase: { status: 'not_started' },
+  };
+  let current = status;
+  const ops = new FacebookProvider().directUpload(
+    { pin, proof, video: { grant }, claims, token: 'synthetic' },
+    async (_, init) => {
+      assert.equal(init.method, 'GET');
+      return Response.json({ id: session.id, status: current });
+    }
+  );
+  for (const fields of [
+    { bytes_transferred: grant.bytes },
+    { bytes_transfered: grant.bytes },
+    { bytes_transferred: grant.bytes, bytes_transfered: grant.bytes, source_file_size: grant.bytes },
+  ]) {
+    current = { ...status, uploading_phase: { status: 'complete', ...fields } };
+    assert.equal((await ops.status(session)).status, 'ready');
+  }
+  for (const delta of [
+    { uploading_phase: { status: 'complete' } },
+    { uploading_phase: { ...status.uploading_phase, bytes_transferred: grant.bytes - 1 } },
+    { uploading_phase: { ...status.uploading_phase, source_file_size: grant.bytes + 1 } },
+    { uploading_phase: { ...status.uploading_phase, bytes_transfered: grant.bytes - 1 } },
+    { processing_phase: { status: 'error' } },
+    { publishing_phase: { status: 'completed' } },
+    { publishing_phase: { status: 'not_started', publish_status: 'published' } },
+    { video_status: 'expired' },
+  ]) {
+    current = { ...status, ...delta };
+    const result = await ops.status(session).catch(() => ({ status: 'held' }));
+    assert.notEqual(result.status, 'ready');
+  }
+});
+
 test('a reviewed exempt Page Reel needs no label field, while its caption and release evidence remain exact', async () => {
   const f = await approved();
   const { id, grant, save, video } = f;
@@ -1587,9 +1662,9 @@ test('a reviewed exempt Page Reel needs no label field, while its caption and re
         from: { id: pin.native },
         permalink_url: '/reel/87555/',
         status: {
-          video_status: 'ready',
-          uploading_phase: { status: 'complete' },
-          processing_phase: { status: 'complete' },
+          video_status: finished ? 'ready' : 'upload_complete',
+          uploading_phase: { status: 'complete', bytes_transferred: cut.length },
+          processing_phase: { status: finished ? 'complete' : 'not_started' },
           publishing_phase: finished
             ? { status: 'completed', publish_status: 'published', publish_time: grant.publishAt / 1000 }
             : { status: 'not_started' },

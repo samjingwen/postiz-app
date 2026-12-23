@@ -35,9 +35,10 @@ const grant = z
     credit: z.string().max(500),
     settings: z.record(z.unknown()),
     rights: digest,
-    rightsUntil: timestamp,
+    rightsUntil: timestamp.nullable(),
     publishAt: timestamp,
-    windowEnd: timestamp,
+    windowEnd: timestamp.nullable(),
+    untilCancelled: z.literal(true).optional(),
     approvedAt: timestamp,
     producer: id,
     approvedBy: id,
@@ -62,7 +63,9 @@ const grant = z
     decision: digest,
   })
   .strict();
-export type Grant = z.infer<typeof grant>;
+export type Grant = Omit<z.infer<typeof grant>, 'windowEnd'> & {
+  windowEnd: number;
+};
 export type ReviewTarget = {
   id: string;
   destination: Pin;
@@ -125,12 +128,22 @@ export function approval(
     g.publishAt !== target.publishDate.getTime()
   )
     hold('approval does not match the draft');
+  // Only an explicit, reviewed Reel decision can omit an end time.
+  // Keep the transport's numeric deadline separate from the signed data.
+  const open = g.untilCancelled === true;
+  if (
+    open !== (g.windowEnd === null) ||
+    (open && g.format !== 'reel') ||
+    (!open && g.rightsUntil === null)
+  )
+    hold('invalid approval duration');
+  const end = g.windowEnd ?? g.rightsUntil ?? Number.MAX_SAFE_INTEGER;
   if (
     g.approvedAt > now ||
     g.approvedAt > g.publishAt ||
-    g.publishAt >= g.windowEnd ||
-    g.windowEnd > g.rightsUntil ||
-    now >= g.windowEnd ||
+    g.publishAt >= end ||
+    (g.rightsUntil !== null && end > g.rightsUntil) ||
+    now >= end ||
     (gate.phase === 'schedule' ? now >= g.publishAt : now < g.publishAt)
   )
     hold('outside the approved time window');
@@ -148,10 +161,10 @@ export function approval(
       reel &&
       (reel.draft === g.draft ||
         g.publishAt < reel.scheduled ||
-        g.windowEnd > reel.scheduled + 900000)
+        end > reel.scheduled + 900000)
     ) {
       hold('outside companion Reel interval');
     }
   } else if (g.story) hold('unexpected Story approval');
-  return { grant: g, revision };
+  return { grant: { ...g, windowEnd: end }, revision };
 }

@@ -89,17 +89,42 @@ export function pageVideo(
         )
       )
         hold('invalid Page video status');
+      // The Page status endpoint and its reference use different spellings.
+      // Ambiguous offsets can authorize neither a resume nor a finish.
+      const received = upload.bytes_transferred ?? upload.bytes_transfered;
+      if (
+        [upload.bytes_transferred, upload.bytes_transfered].some(
+          (n) => n !== undefined && (!Number.isSafeInteger(n) || n !== received)
+        ) ||
+        (upload.source_file_size !== undefined &&
+          upload.source_file_size !== grant.bytes) ||
+        s.publishing_phase.publish_status ||
+        s.publishing_phase.publish_time
+      )
+        hold('conflicting Page video status');
       if (upload.status === 'in_progress') {
-        // Meta spells this Page field with one r.
         return {
           status: 'missing',
           session: session.id,
-          offset: upload.bytes_transfered,
+          offset: received,
         };
       }
-      if (upload.status !== 'complete') hold('Page transfer unconfirmed');
       if (
-        s.processing_phase?.status === 'complete' &&
+        !['complete', 'completed'].includes(upload.status) ||
+        (received !== undefined && received !== grant.bytes)
+      )
+        hold('Page transfer unconfirmed');
+      // For local Page Reels, finish closes the upload session. Processing
+      // may not start before that request. This is not publication evidence.
+      if (
+        !story &&
+        s.video_status === 'upload_complete' &&
+        s.processing_phase?.status === 'not_started' &&
+        received === grant.bytes
+      )
+        return { status: 'ready', session: session.id };
+      if (
+        ['complete', 'completed'].includes(s.processing_phase?.status) &&
         ['ready', 'upload_complete'].includes(s.video_status)
       )
         return { status: 'ready', session: session.id };

@@ -10,9 +10,11 @@ if (!['backend', 'orchestrator'].includes(app)) throw Error('Unexpected applicat
 process.chdir(`/app/apps/${app}`);
 const parsed = ts.getParsedCommandLineOfConfigFile(path.resolve('tsconfig.release.json'), {}, ts.sys);
 if (parsed.errors.length) throw Error('Invalid release configuration');
-const sources = ['direct', 'direct.repository', 'direct.claims', 'direct.hosted', 'posts.service',
-  'posts.repository', 'direct.attempt'].map(name =>
-  `/app/libraries/nestjs-libraries/src/database/prisma/posts/${name}.ts`);
+const sources = [
+  'database/prisma/posts/direct.approval',
+  'integrations/social/facebook.direct',
+  'database/prisma/posts/direct.attempt',
+].map(name => `/app/libraries/nestjs-libraries/src/${name}.ts`);
 const program = ts.createProgram(sources, { ...parsed.options, rootDir: '/app' });
 const before = [tsconfigPathsBeforeHookFactory(parsed.options)];
 for (const source of sources) {

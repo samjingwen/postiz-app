@@ -1,4 +1,4 @@
-"""Rebuild the hosted transition patch from its verified ARM64 parent (AGPL-3.0-only)."""
+"""Rebuild the Reel handoff fix from its verified ARM64 parent (AGPL-3.0-only)."""
 
 import hashlib
 import json
@@ -8,7 +8,7 @@ import sys
 
 from build import BASE, ROOT, context, git
 
-PARENT = "77cc085ad79494388475d24495550adb7708f528"
+PARENT = "46bc7ebbd0a993a78e38a0fb3d618ecd5ecda52b"
 POSTS = "libraries/nestjs-libraries/src/database/prisma/posts/"
 
 
@@ -17,15 +17,8 @@ def main():
     if git("status", "--porcelain") or git("rev-parse", "HEAD^").decode().strip() != PARENT:
         sys.exit("Expected a clean, direct child of the reviewed parent")
     files = {
-        POSTS + name + ".ts"
-        for name in (
-            "direct",
-            "direct.claims",
-            "direct.hosted",
-            "direct.repository",
-            "posts.service",
-            "posts.repository",
-        )
+        POSTS + "direct.approval.ts",
+        "libraries/nestjs-libraries/src/integrations/social/facebook.direct.ts",
     }
     files.update(
         f"downstream/{name}"

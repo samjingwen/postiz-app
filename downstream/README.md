@@ -171,12 +171,24 @@ The login screen and calendar link to this archive.
 For verification, unpack it in a clean directory and compare it against `git archive --prefix=postiz/` of the revision on the image label.
 The commit can also be checked out directly from this fork for rebuilding.
 
-For the hosted transition patch only, a small-memory build can reuse its qualified parent.
-Check out `77cc085a`, run the full build above, verify its source and record its local image ID.
-Return to the transition commit, run both offline checks (including `--types`), then run `python3 -B downstream/update.py <parent-image-id>`.
+For the Reel handoff fix only, a small-memory build can reuse its qualified parent.
+Check out `46bc7ebb`, run the full build above, verify its source and record its local image ID.
+Return to the handoff fix, run both offline checks (including `--types`), then run `python3 -B downstream/update.py <parent-image-id>`.
 This checks the exact parent and changed paths, compiles the affected modules in both server applications and compares an unchanged control against its original JavaScript.
 The composer, public schema, dependencies and workflow code stay unchanged.
 Repeat the source download, startup, recovery and workflow replay checks on the new image.
+
+### Reel approval and upload status
+
+An explicit `untilCancelled: true` with `windowEnd: null` permits a single approved Reel at or after `publishAt` until confirmed, withdrawn or constrained by a real rights deadline.
+Use `rightsUntil: null` only for rights with no end date.
+Existing time-limited decisions remain time-limited and Stories still require an end time.
+Operation timeouts and the one-finish rule apply regardless of approval duration.
+
+For a local Page Reel, Meta can report `upload_complete` and the exact received byte count while processing and publishing are both `not_started`.
+The [Reels API](https://developers.facebook.com/documentation/video-api/guides/reels-publishing) uses `finish` to close the upload.
+For this state require a complete upload, an exact byte count, no reported errors and no prior publication before the finish request.
+Only subsequent provider readback can confirm a public Reel.
 
 The fork maintainer owns each security upgrade, test run, release record and rollback rehearsal.
 Track official releases, prioritize urgent fixes and pause direct dispatch when necessary.

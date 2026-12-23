@@ -6,6 +6,7 @@ ARG PREVIOUS_SOURCE
 WORKDIR /app
 RUN --network=none node -e "if (require('crypto').createHash('sha256').update(require('fs').readFileSync('apps/frontend/public/source/postiz.tar.gz')).digest('hex')!==process.env.PREVIOUS_SOURCE) throw Error('Unexpected parent archive')"
 COPY libraries/nestjs-libraries/src/database/prisma/posts/ ./libraries/nestjs-libraries/src/database/prisma/posts/
+COPY libraries/nestjs-libraries/src/integrations/social/facebook.direct.ts ./libraries/nestjs-libraries/src/integrations/social/facebook.direct.ts
 COPY downstream/ ./downstream/
 RUN --network=none node --max-old-space-size=2450 downstream/compiler/update.cjs backend
 RUN --network=none node --max-old-space-size=2450 downstream/compiler/update.cjs orchestrator
